@@ -1,0 +1,587 @@
+use crate::{
+    profile::ProfileStore,
+    wifi,
+    windows::{self, PenDevice, ScreenMap},
+};
+use estab_protocol::{Packet, PenFrame, PenState, Phase, Surface};
+use std::{
+    io::{self, BufReader, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+pub(crate) const LOCAL: &str = "127.0.0.1:27183";
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WifiTarget {
+    Listen(SocketAddr),
+    Connect(SocketAddr),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Transport {
+    Usb,
+    Wifi,
+}
+
+impl Transport {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Wifi => "Wi-Fi",
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Usb => 0,
+            Self::Wifi => 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Event {
+    Listening(SocketAddr, bool),
+    WifiTarget(WifiTarget),
+    Pin(String),
+    PinUsed,
+    Pairing,
+    Connected(Transport, Option<SocketAddr>, Surface),
+    Disconnected,
+    Problem(Transport, String),
+    Trace(String),
+}
+
+impl Event {
+    pub(crate) fn print(self) {
+        match self {
+            Self::Listening(address, dry) => {
+                println!("监听 {address}{}", if dry { "（只记录事件）" } else { "" });
+            }
+            Self::WifiTarget(WifiTarget::Listen(address)) => println!("Wi-Fi 地址 {address}"),
+            Self::WifiTarget(WifiTarget::Connect(address)) => {
+                println!("Wi-Fi 将连接平板 {address}")
+            }
+            Self::Pin(pin) => println!("Wi-Fi 配对 PIN {pin}"),
+            Self::Connected(transport, _, surface) => println!(
+                "已连接采样端，绘写区域 {} × {}（{}）",
+                surface.width,
+                surface.height,
+                transport.label()
+            ),
+            Self::Disconnected => println!("采样端已断开"),
+            Self::Problem(transport, detail) => {
+                eprintln!("{} 会话已结束: {detail}", transport.label())
+            }
+            Self::Trace(line) => println!("{line}"),
+            Self::PinUsed | Self::Pairing => {}
+        }
+    }
+}
+
+fn emit(events: &Sender<Event>, event: Event) {
+    let _ = events.send(event);
+}
+
+#[derive(Default)]
+struct StopState {
+    stopping: bool,
+    sockets: [Option<TcpStream>; 2],
+}
+
+#[derive(Default)]
+struct Control {
+    state: Mutex<StopState>,
+    changed: Condvar,
+    refresh_pin: AtomicBool,
+}
+
+impl Control {
+    fn stopping(&self) -> bool {
+        self.state.lock().unwrap().stopping
+    }
+
+    fn wait(&self, interval: Duration) {
+        let state = self.state.lock().unwrap();
+        if !state.stopping {
+            drop(self.changed.wait_timeout(state, interval).unwrap());
+        }
+    }
+
+    fn track(&self, transport: Transport, stream: &TcpStream) -> io::Result<SocketLease<'_>> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopping {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "接收器正在停止"));
+        }
+        state.sockets[transport.slot()] = Some(stream.try_clone()?);
+        Ok(SocketLease {
+            control: self,
+            transport,
+        })
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stopping = true;
+        for stream in state.sockets.iter_mut().filter_map(Option::take) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.changed.notify_all();
+    }
+}
+
+struct SocketLease<'a> {
+    control: &'a Control,
+    transport: Transport,
+}
+
+impl Drop for SocketLease<'_> {
+    fn drop(&mut self) {
+        self.control.state.lock().unwrap().sockets[self.transport.slot()] = None;
+    }
+}
+
+enum WifiEndpoint {
+    Listener(TcpListener),
+    Tablet(SocketAddr),
+}
+
+pub(crate) struct Service {
+    control: Arc<Control>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Service {
+    pub(crate) fn start(
+        usb_address: SocketAddr,
+        wifi_target: Option<WifiTarget>,
+        dry_run: bool,
+        profiles: Arc<ProfileStore>,
+    ) -> io::Result<(Self, mpsc::Receiver<Event>)> {
+        let usb = TcpListener::bind(usb_address).map_err(|error| {
+            io::Error::other(format!("USB 地址 {usb_address} 无法监听: {error}"))
+        })?;
+        usb.set_nonblocking(true)?;
+        let wifi = wifi_target
+            .map(|target| {
+                let (endpoint, actual_target) = match target {
+                    WifiTarget::Listen(address) => {
+                        let listener = TcpListener::bind(address).map_err(|error| {
+                            io::Error::other(format!("Wi-Fi 地址 {address} 无法监听: {error}"))
+                        })?;
+                        listener.set_nonblocking(true)?;
+                        let actual = listener.local_addr()?;
+                        (WifiEndpoint::Listener(listener), WifiTarget::Listen(actual))
+                    }
+                    WifiTarget::Connect(address) => (WifiEndpoint::Tablet(address), target),
+                };
+                let (pairing, pin) = wifi::WifiPairing::load()?;
+                Ok::<_, io::Error>((endpoint, actual_target, pairing, pin))
+            })
+            .transpose()?;
+
+        let control = Arc::new(Control::default());
+        let (events, receive_events) = mpsc::channel();
+        let receiver = Arc::new(Receiver::new(profiles, dry_run, events));
+        let mut service = Self {
+            control: Arc::clone(&control),
+            workers: Vec::new(),
+        };
+        emit(
+            &receiver.events,
+            Event::Listening(usb.local_addr()?, dry_run),
+        );
+        if let Some((endpoint, target, mut pairing, pin)) = wifi {
+            emit(&receiver.events, Event::WifiTarget(target));
+            emit(&receiver.events, Event::Pin(pin));
+            let shared = Arc::clone(&receiver);
+            let control = Arc::clone(&control);
+            service
+                .workers
+                .push(
+                    thread::Builder::new()
+                        .name("EsTab Wi-Fi".into())
+                        .spawn(move || {
+                            run_wifi(endpoint, &shared, &control, &mut pairing);
+                        })?,
+                );
+        }
+        service.workers.push(
+            thread::Builder::new()
+                .name("EsTab USB".into())
+                .spawn(move || {
+                    run_usb(usb, &receiver, &control);
+                })?,
+        );
+        Ok((service, receive_events))
+    }
+
+    pub(crate) fn refresh_pin(&self) {
+        self.control.refresh_pin.store(true, Ordering::Relaxed);
+        self.control.changed.notify_all();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.control.stop();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run_usb(listener: TcpListener, receiver: &Receiver, control: &Control) {
+    while !control.stopping() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let result = (|| {
+                    stream.set_nonblocking(false)?;
+                    let _lease = control.track(Transport::Usb, &stream)?;
+                    receiver.receive_usb(stream)
+                })();
+                report_issue(receiver, control, Transport::Usb, result);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                control.wait(Duration::from_millis(60));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                report_issue(receiver, control, Transport::Usb, Err(error));
+                break;
+            }
+        }
+    }
+}
+
+fn run_wifi(
+    endpoint: WifiEndpoint,
+    receiver: &Receiver,
+    control: &Control,
+    pairing: &mut wifi::WifiPairing,
+) {
+    while !control.stopping() {
+        if control.refresh_pin.swap(false, Ordering::Relaxed) {
+            match pairing.refresh_pin() {
+                Ok(()) => emit(&receiver.events, Event::Pin(pairing.pin_code().to_owned())),
+                Err(error) => report_issue(receiver, control, Transport::Wifi, Err(error)),
+            }
+        }
+        let stream = match &endpoint {
+            WifiEndpoint::Listener(listener) => match listener.accept() {
+                Ok((stream, _)) => Some(stream),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    control.wait(Duration::from_millis(60));
+                    None
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+                Err(error) => {
+                    report_issue(receiver, control, Transport::Wifi, Err(error));
+                    break;
+                }
+            },
+            WifiEndpoint::Tablet(address) => {
+                TcpStream::connect_timeout(address, Duration::from_millis(600)).ok()
+            }
+        };
+        if let Some(stream) = stream {
+            let result = (|| {
+                stream.set_nonblocking(false)?;
+                let _lease = control.track(Transport::Wifi, &stream)?;
+                receiver.receive_wifi(stream, pairing)
+            })();
+            report_issue(receiver, control, Transport::Wifi, result);
+        }
+        if matches!(&endpoint, WifiEndpoint::Tablet(_)) {
+            control.wait(Duration::from_millis(700));
+        }
+    }
+}
+
+fn report_issue(
+    receiver: &Receiver,
+    control: &Control,
+    transport: Transport,
+    result: io::Result<()>,
+) {
+    if let Err(error) = result
+        && !control.stopping()
+    {
+        emit(
+            &receiver.events,
+            Event::Problem(transport, error.to_string()),
+        );
+    }
+}
+
+pub(crate) struct Receiver {
+    active: Mutex<()>,
+    dry_run: bool,
+    profiles: Arc<ProfileStore>,
+    events: Sender<Event>,
+}
+
+impl Receiver {
+    pub(crate) fn new(profiles: Arc<ProfileStore>, dry_run: bool, events: Sender<Event>) -> Self {
+        Self {
+            active: Mutex::new(()),
+            dry_run,
+            profiles,
+            events,
+        }
+    }
+
+    pub(crate) fn claim(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
+        self.active
+            .try_lock()
+            .map_err(|_| io::Error::other("已有平板连接，请先断开原连接"))
+    }
+
+    fn receive_usb(&self, stream: TcpStream) -> io::Result<()> {
+        let _active = self.claim()?;
+        let peer = stream.peer_addr().ok();
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        self.receive(stream, Transport::Usb, peer)
+    }
+
+    pub(crate) fn receive_wifi(
+        &self,
+        stream: TcpStream,
+        pairing: &mut wifi::WifiPairing,
+    ) -> io::Result<()> {
+        let peer = stream.peer_addr().ok();
+        let previous_pin = pairing.pin_code().to_owned();
+        emit(&self.events, Event::Pairing);
+        let authentication = pairing.authenticate(stream, TIMEOUT);
+        if pairing.pin_code() != previous_pin {
+            emit(&self.events, Event::Pin(pairing.pin_code().to_owned()));
+        }
+        let (mut stream, first_pairing) = authentication?;
+        let _active = match self.claim() {
+            Ok(guard) => guard,
+            Err(error) => {
+                stream.write_all(&[wifi::BUSY])?;
+                stream.flush()?;
+                return Err(error);
+            }
+        };
+        pairing.finish(&mut stream, first_pairing)?;
+        if first_pairing {
+            emit(&self.events, Event::PinUsed);
+        }
+        self.receive(stream, Transport::Wifi, peer)
+    }
+
+    fn receive(
+        &self,
+        stream: impl Read + Write,
+        transport: Transport,
+        peer: Option<SocketAddr>,
+    ) -> io::Result<()> {
+        let mut profiles = self.profiles.snapshot();
+        let mut reader = BufReader::new(stream);
+        let surface = Surface::read(&mut reader)?;
+        let mut session = Session::new(surface, self.dry_run, &self.events)?;
+        emit(&self.events, Event::Connected(transport, peer, surface));
+        let mut pressed = None;
+        let result = (|| {
+            loop {
+                match Packet::read(&mut reader) {
+                    Ok(Packet::Heartbeat) => {
+                        if matches!(transport, Transport::Wifi) {
+                            reader.get_mut().write_all(&[wifi::HEARTBEAT_ACK])?;
+                            reader.get_mut().flush()?;
+                        }
+                    }
+                    Ok(Packet::Sample(sample)) => {
+                        if sample.in_range && !sample.contact && sample.buttons == 0 {
+                            let latest = self.profiles.snapshot();
+                            if !Arc::ptr_eq(&profiles, &latest) {
+                                profiles = latest;
+                                pressed = None;
+                            }
+                        }
+                        let held = sample.buttons & profiles.shortcut_button != 0;
+                        if sample.in_range {
+                            if pressed.replace(held) == Some(false) && held {
+                                let app = windows::app_name(windows::foreground());
+                                if let Some(chord) = profiles.shortcut_for(app.as_deref()) {
+                                    emit(
+                                        &self.events,
+                                        Event::Trace(format!(
+                                            "快捷键 {:?} → {}",
+                                            app.as_deref().unwrap_or("默认"),
+                                            chord.text,
+                                        )),
+                                    );
+                                    if !self.dry_run {
+                                        windows::send_shortcut(chord)?;
+                                    }
+                                }
+                            }
+                        } else {
+                            pressed = None;
+                        }
+                        for frame in session
+                            .state
+                            .update(sample, sample.buttons & profiles.eraser != 0)
+                        {
+                            session.send(frame)?;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        })();
+        let reset = session.reset();
+        emit(&self.events, Event::Disconnected);
+        result.and(reset)
+    }
+}
+
+struct Session<'a> {
+    state: PenState,
+    device: Option<(PenDevice, ScreenMap)>,
+    pressure_range: Option<(u16, u16)>,
+    events: &'a Sender<Event>,
+}
+
+impl<'a> Session<'a> {
+    fn new(surface: Surface, dry_run: bool, events: &'a Sender<Event>) -> io::Result<Self> {
+        let device = if dry_run {
+            None
+        } else {
+            Some((PenDevice::new()?, ScreenMap::primary(surface)))
+        };
+        Ok(Self {
+            state: PenState::default(),
+            device,
+            pressure_range: None,
+            events,
+        })
+    }
+
+    fn send(&mut self, frame: PenFrame) -> io::Result<()> {
+        if let Some((device, map)) = &self.device {
+            return device.send(frame, map.point(frame.x, frame.y));
+        }
+        match frame.phase {
+            Phase::Down => {
+                self.pressure_range = Some((frame.pressure, frame.pressure));
+                emit(self.events, Event::Trace(format!("Down {:?}", frame.tool)));
+            }
+            Phase::Move => {
+                if let Some((min, max)) = &mut self.pressure_range {
+                    *min = (*min).min(frame.pressure);
+                    *max = (*max).max(frame.pressure);
+                }
+            }
+            Phase::Up => {
+                if let Some((min, max)) = self.pressure_range.take() {
+                    emit(
+                        self.events,
+                        Event::Trace(format!("Up {:?}  压感 {min}..{max}", frame.tool)),
+                    );
+                }
+            }
+            Phase::Leave => emit(self.events, Event::Trace(format!("Leave {:?}", frame.tool))),
+            Phase::Hover => {}
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        let mut result = Ok(());
+        for frame in self.state.reset() {
+            // Try to withdraw the pointer even if sending the preceding frame failed.
+            result = result.and(self.send(frame));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{Button, Config, Profiles};
+    use estab_protocol::{PRIMARY, SECONDARY, Sample};
+
+    #[test]
+    fn live_edit_waits_for_release_and_stop_finishes_the_active_stroke() {
+        let profiles = Arc::new(ProfileStore::new(Profiles::load(None).unwrap()));
+        let (service, events) = Service::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            true,
+            Arc::clone(&profiles),
+        )
+        .unwrap();
+        let Ok(Event::Listening(address, _)) = events.recv_timeout(Duration::from_secs(2)) else {
+            panic!("USB listener did not report its address");
+        };
+        let mut tablet = TcpStream::connect(address).unwrap();
+        tablet
+            .write_all(
+                &Surface {
+                    width: 1280,
+                    height: 800,
+                }
+                .encode(),
+            )
+            .unwrap();
+        let report = |tablet: &mut TcpStream, contact, buttons| {
+            let sample = Sample {
+                x: 2000,
+                y: 3000,
+                in_range: true,
+                pressure: 15000,
+                contact,
+                buttons,
+                ..Sample::default()
+            };
+            tablet.write_all(&Packet::Sample(sample).encode()).unwrap();
+        };
+        report(&mut tablet, false, 0);
+        report(&mut tablet, true, PRIMARY);
+        wait_for_trace(&events, "Down Eraser");
+        let mut edited = Config::load(None).unwrap();
+        edited.eraser_button = Button::Secondary;
+        profiles.replace(Profiles::from_config(&edited).unwrap());
+
+        report(&mut tablet, true, PRIMARY);
+        report(&mut tablet, false, PRIMARY);
+        wait_for_trace(&events, "Up Eraser");
+        report(&mut tablet, false, 0);
+        report(&mut tablet, true, SECONDARY);
+        wait_for_trace(&events, "Down Eraser");
+
+        drop(service);
+        wait_for_trace(&events, "Up Eraser");
+        wait_for_trace(&events, "Leave Eraser");
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Disconnected)
+        ));
+    }
+
+    fn wait_for_trace(events: &mpsc::Receiver<Event>, prefix: &str) {
+        for _ in 0..12 {
+            if let Event::Trace(line) = events.recv_timeout(Duration::from_secs(2)).unwrap() {
+                assert!(!line.starts_with("快捷键"), "unexpected shortcut: {line}");
+                if line.starts_with(prefix) {
+                    return;
+                }
+            }
+        }
+        panic!("missing event {prefix}");
+    }
+}

@@ -67,7 +67,6 @@ impl PairingPin {
         let now = Instant::now();
         let rejection = if now >= self.expires || self.tries_left == 0 {
             *self = Self::new()?;
-            println!("Wi-Fi 配对 PIN {}", self.digits());
             Some((REFRESHED, "配对 PIN 已更新"))
         } else if now < self.next_attempt {
             Some((TOO_SOON, "请稍候再尝试配对"))

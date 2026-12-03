@@ -60,6 +60,15 @@ impl WifiPairing {
         })
     }
 
+    pub(crate) fn pin_code(&self) -> &str {
+        self.pin.digits()
+    }
+
+    pub(crate) fn refresh_pin(&mut self) -> io::Result<()> {
+        self.pin = pin::PairingPin::new()?;
+        Ok(())
+    }
+
     pub fn authenticate(
         &mut self,
         socket: TcpStream,
@@ -207,10 +216,13 @@ impl Write for PairingSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Receiver, profile::Profiles};
+    use crate::{
+        profile::{ProfileStore, Profiles},
+        receiver::Receiver,
+    };
     use estab_protocol::{PRIMARY, Packet, Sample, Surface};
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
-    use std::{net::TcpListener, sync::Mutex, thread};
+    use std::{net::TcpListener, sync::mpsc, thread};
 
     const CODE: &str = "AAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -356,11 +368,12 @@ mod tests {
         let (mut pairing, config) = pairing_fixture();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let receiver = Receiver {
-            active: Mutex::new(()),
-            dry_run: true,
-            profiles: Profiles::load(None).unwrap(),
-        };
+        let (events, _notices) = mpsc::channel();
+        let receiver = Receiver::new(
+            Arc::new(ProfileStore::new(Profiles::load(None).unwrap())),
+            true,
+            events,
+        );
         for cut_during_stroke in [true, false] {
             let windows = TcpStream::connect(address).unwrap();
             let (tablet, _) = listener.accept().unwrap();

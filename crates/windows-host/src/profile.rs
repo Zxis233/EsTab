@@ -1,24 +1,58 @@
 use estab_protocol::{PRIMARY, SECONDARY};
-use serde::Deserialize;
-use std::{collections::HashMap, fs, io, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    path::Path,
+    sync::{Arc, RwLock},
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Button {
+pub(crate) enum Button {
     #[default]
     Primary,
     Secondary,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub(crate) struct Config {
     #[serde(default)]
-    eraser_button: Button,
-    default_shortcut: Option<String>,
+    pub(crate) eraser_button: Button,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) default_shortcut: Option<String>,
     #[serde(default)]
-    shortcuts: HashMap<String, String>,
+    pub(crate) shortcuts: BTreeMap<String, String>,
+}
+
+impl Config {
+    pub(crate) fn load(path: Option<&Path>) -> io::Result<Self> {
+        match path {
+            Some(path) => toml::from_str(&fs::read_to_string(path)?).map_err(invalid),
+            None => Ok(Self {
+                default_shortcut: Some("Ctrl+Z".to_owned()),
+                ..Self::default()
+            }),
+        }
+    }
+}
+
+pub(crate) struct ProfileStore(RwLock<Arc<Profiles>>);
+
+impl ProfileStore {
+    pub(crate) fn new(profiles: Profiles) -> Self {
+        Self(RwLock::new(Arc::new(profiles)))
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Profiles> {
+        Arc::clone(&self.0.read().unwrap())
+    }
+
+    pub(crate) fn replace(&self, profiles: Profiles) {
+        *self.0.write().unwrap() = Arc::new(profiles);
+    }
 }
 
 pub struct Profiles {
@@ -30,24 +64,21 @@ pub struct Profiles {
 
 impl Profiles {
     pub fn load(path: Option<&Path>) -> io::Result<Self> {
-        let config = match path {
-            Some(path) => toml::from_str(&fs::read_to_string(path)?).map_err(invalid)?,
-            None => Config {
-                default_shortcut: Some("Ctrl+Z".to_owned()),
-                ..Config::default()
-            },
-        };
+        Self::from_config(&Config::load(path)?)
+    }
+
+    pub(crate) fn from_config(config: &Config) -> io::Result<Self> {
         let (eraser, shortcut_button) = match config.eraser_button {
             Button::Primary => (PRIMARY, SECONDARY),
             Button::Secondary => (SECONDARY, PRIMARY),
         };
-        let apps = config
-            .shortcuts
-            .into_iter()
-            .map(|(name, chord)| {
-                Chord::parse(&chord).map(|shortcut| (name.to_ascii_lowercase(), shortcut))
-            })
-            .collect::<io::Result<_>>()?;
+        let mut apps = HashMap::new();
+        for (name, chord) in &config.shortcuts {
+            let normalized = name.to_ascii_lowercase();
+            if apps.insert(normalized, Chord::parse(chord)?).is_some() {
+                return Err(invalid(format!("重复的应用规则 {name}")));
+            }
+        }
         let fallback = config
             .default_shortcut
             .as_deref()
@@ -75,7 +106,7 @@ pub struct Chord {
 }
 
 impl Chord {
-    fn parse(text: &str) -> io::Result<Self> {
+    pub(crate) fn parse(text: &str) -> io::Result<Self> {
         let mut parts: Vec<_> = text
             .split('+')
             .map(|part| part.trim().to_ascii_uppercase())

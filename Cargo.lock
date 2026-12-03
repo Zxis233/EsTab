@@ -220,9 +220,10 @@ dependencies = [
 
 [[package]]
 name = "estab-host"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "estab-protocol",
+ "find-msvc-tools",
  "rcgen",
  "ring",
  "rustls",
@@ -236,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "estab-protocol"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "fastrand"

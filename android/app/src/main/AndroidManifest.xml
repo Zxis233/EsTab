@@ -6,7 +6,9 @@
     <application
         android:label="EsTab 数位板诊断"
         android:allowBackup="false"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:theme="@style/Theme.EsTab">
         <activity
             android:name=".MainActivity"
             android:exported="true"

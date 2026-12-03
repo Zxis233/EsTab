@@ -2,6 +2,16 @@
 
 用小米平板 5 Pro 作为 Windows 11 的无屏数位板。Windows 接收器使用 Rust，Android 诊断版用原生 View 采集笔事件。
 
+## Windows 托盘与设置
+
+双击 `dist/estab-tray.exe` 打开设置。如果旧命令行接收器仍占用同一端口，先在旧终端按 `Ctrl+C`。
+
+- **连接**。选择 USB 或常用的 Wi-Fi 连接方向，再点「启动接收器」。USB 可刷新并选择已授权的平板，启动时会设置 ADB 转发。已手动转发或使用本机模拟时选择「仅监听本机」。Wi-Fi 启动后用「显示 PIN」查看配对 PIN。
+- **侧键**。「互换侧键」会保存新的橡皮键选择。要配置某个应用，输入程序名和快捷键，点「添加或更新」，再保存侧键设置。默认快捷键留空时，只有列出的应用会触发快捷键。连接中的笔画和按住的键结束后应用新设置。
+- **托盘**。关闭设置窗口会收起到托盘。托盘菜单可打开设置、查看状态、启动、停止或退出。
+
+设置窗口会显示当前的 `profiles.toml` 路径。项目内默认读取 `D:/EsTab/profiles.toml`，连接选项保存到 `%LOCALAPPDATA%/EsTab/desktop.toml`。
+
 ## 在 Windows 画图验收
 
 1. 打开画图，建一张空白画布，选定画笔并调大笔画尺寸。
@@ -27,7 +37,7 @@ cargo test -p estab-host win32_pointer_delivery -- --ignored --nocapture
 
 ## USB 连接平板
 
-安装 `dist/estab-diagnostic.apk`，打开界面后直接观察日志。分别测试轻重笔画、两键在悬停和落笔时的按下与松开，以及按住各键点屏时的 MIUI 行为。使用「复制日志」导出记录。
+安装 `dist/estab-diagnostic.apk`，打开界面后点击「显示日志」。分别测试轻重笔画、两键在悬停和落笔时的按下与松开，以及按住各键点屏时的 MIUI 行为。使用「复制日志」导出记录。
 
 要测试 USB，先开启 USB 调试并授权电脑，再运行以下命令。
 
@@ -44,7 +54,7 @@ MIUI 13 实测时，两枚侧键可以从悬停前一直按住到抬笔，普通
 
 ## Wi-Fi 连接平板
 
-让平板和 Windows 电脑接入同一个局域网。电脑可以通过网线接入。安装同版本的 Windows 接收器和 APK。
+让平板和 Windows 电脑接入同一个局域网。电脑可以通过网线接入。使用 `dist` 目录中的 Windows 接收器和 Android APK。
 
 ### 平板主动连接电脑
 
@@ -54,7 +64,7 @@ MIUI 13 实测时，两枚侧键可以从悬停前一直按住到抬笔，普通
 ./dist/estab-host.exe serve --profiles profiles.toml --wifi 192.168.1.10:27183
 ```
 
-在平板选「Wi-Fi 连接电脑」，填电脑 IP 和终端显示的 6 位数字 PIN，点击「连接」。首次成功后 App 会保存连接凭据，下次可以把 PIN 留空。旧版保存过的配对也可直接重连。
+在平板选「Wi-Fi 连接电脑」，输入电脑 IP 或从旁边的下拉菜单选择历史地址。填写终端显示的 6 位数字 PIN 后点击「连接」。成功连接的 IP 会保存到历史。首次成功后 App 会保存连接凭据，下次可以把 PIN 留空。旧版保存过的配对也可直接重连。
 
 ### Windows 主动连接平板
 
@@ -72,7 +82,7 @@ PIN 用于首次配对。终端提示 PIN 已更新时，输入最新显示的�
 
 ```powershell
 cargo test --workspace
-cargo build --release -p estab-host
+cargo build --release -p estab-host --bins
 $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 ./android/gradlew.bat -p android :app:assembleDebug
 ```

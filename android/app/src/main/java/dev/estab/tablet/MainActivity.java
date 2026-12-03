@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.SharedPreferences;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -28,17 +27,23 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import java.net.Inet4Address;
 import java.util.ArrayDeque;
+import java.util.LinkedHashSet;
+import org.json.JSONArray;
+import org.json.JSONException;
 
 public final class MainActivity extends Activity {
     private static final String LOG_TAG = "EsTab";
     private static final int LOG_LIMIT = 180;
     private static final int DEFAULT_PORT = 27183;
     private static final String USB_HOST = "127.0.0.1";
+    private static final String LAST_WIFI_HOST = "wifi_host";
+    private static final String WIFI_HOST_HISTORY = "wifi_host_history";
     private static final int USB = 0;
     private static final int WIFI_CONNECT = 1;
     private static final int WIFI_WAIT = 2;
@@ -47,6 +52,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences connections;
     private Spinner mode;
     private EditText host;
+    private Button hostHistory;
     private EditText port;
     private EditText pairingPin;
     private Button connect;
@@ -66,7 +72,6 @@ public final class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.WHITE);
         root.setPadding(dp(12), dp(4), dp(12), dp(8));
 
         LinearLayout toolbar = new LinearLayout(this);
@@ -82,10 +87,13 @@ public final class MainActivity extends Activity {
         host = edit("电脑局域网 IP", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         port = edit("端口", "", InputType.TYPE_CLASS_NUMBER);
         toolbar.addView(host, new LinearLayout.LayoutParams(0, -2, 2));
+        hostHistory = button("▾", this::showHostHistory);
+        hostHistory.setContentDescription("选择历史 IP");
+        toolbar.addView(hostHistory, new LinearLayout.LayoutParams(dp(48), -2));
         toolbar.addView(port, new LinearLayout.LayoutParams(dp(86), -2));
         connect = button("连接", ignored -> toggleConnection());
         toolbar.addView(connect);
-        showLog = button("隐藏日志", ignored -> toggleLog());
+        showLog = button("显示日志", ignored -> toggleLog());
         toolbar.addView(showLog);
         root.addView(toolbar);
 
@@ -160,9 +168,10 @@ public final class MainActivity extends Activity {
 
     private void buildLogPanel(FrameLayout capture) {
         logPanel = new LinearLayout(this);
+        logPanel.setVisibility(View.GONE);
         logPanel.setOrientation(LinearLayout.VERTICAL);
         logPanel.setPadding(dp(8), 0, dp(8), dp(4));
-        logPanel.setBackgroundColor(Color.rgb(235, 241, 249));
+        logPanel.setBackgroundColor(getColor(R.color.panel_background));
         LinearLayout actions = new LinearLayout(this);
         actions.addView(button("复制日志", ignored -> {
             ClipboardManager clipboard = getSystemService(ClipboardManager.class);
@@ -200,11 +209,57 @@ public final class MainActivity extends Activity {
         return mode.getSelectedItemPosition() == WIFI_WAIT;
     }
 
+    private LinkedHashSet<String> savedWifiHosts() {
+        LinkedHashSet<String> hosts = new LinkedHashSet<>();
+        String lastHost = connections.getString(LAST_WIFI_HOST, "").trim();
+        if (!lastHost.isEmpty()) {
+            hosts.add(lastHost);
+        }
+        try {
+            JSONArray history = new JSONArray(connections.getString(WIFI_HOST_HISTORY, "[]"));
+            for (int i = 0; i < history.length(); i++) {
+                String address = history.optString(i, "").trim();
+                if (!address.isEmpty()) {
+                    hosts.add(address);
+                }
+            }
+        } catch (JSONException error) {
+            Log.w(LOG_TAG, "Could not read Wi-Fi connection history", error);
+        }
+        return hosts;
+    }
+
+    private void showHostHistory(View anchor) {
+        PopupMenu popup = new PopupMenu(this, anchor, Gravity.END);
+        LinkedHashSet<String> hosts = savedWifiHosts();
+        if (hosts.isEmpty()) {
+            popup.getMenu().add("暂无连接历史").setEnabled(false);
+        }
+        for (String address : hosts) {
+            popup.getMenu().add(address);
+        }
+        popup.setOnMenuItemClickListener(item -> {
+            host.setText(item.getTitle());
+            host.setSelection(host.length());
+            return true;
+        });
+        popup.show();
+    }
+
+    private void rememberWifiHost(SharedPreferences.Editor saved, String address) {
+        LinkedHashSet<String> hosts = new LinkedHashSet<>();
+        hosts.add(address);
+        hosts.addAll(savedWifiHosts());
+        saved.putString(LAST_WIFI_HOST, address)
+                .putString(WIFI_HOST_HISTORY, new JSONArray(hosts).toString());
+    }
+
     private void refreshConnectionFields() {
         boolean wifi = wifiMode();
         boolean wait = wifiWaitMode();
         host.setHint(wait ? "平板 Wi-Fi IP" : "电脑局域网 IP");
-        host.setText(wait ? wifiAddress() : (wifi ? connections.getString("wifi_host", "") : USB_HOST));
+        host.setText(wait ? wifiAddress() : (wifi ? connections.getString(LAST_WIFI_HOST, "") : USB_HOST));
+        hostHistory.setVisibility(wifi && !wait ? View.VISIBLE : View.GONE);
         port.setText(Integer.toString(connections.getInt(wifi ? "wifi_port" : "usb_port", DEFAULT_PORT)));
         pairingPin.setVisibility(wifi ? View.VISIBLE : View.GONE);
         pairingPin.setHint(savedWifiCredential().isEmpty()
@@ -215,7 +270,9 @@ public final class MainActivity extends Activity {
 
     private void enableConnectionFields(boolean enabled) {
         mode.setEnabled(enabled);
-        host.setEnabled(enabled && mode.getSelectedItemPosition() == WIFI_CONNECT);
+        boolean editHost = enabled && mode.getSelectedItemPosition() == WIFI_CONNECT;
+        host.setEnabled(editHost);
+        hostHistory.setEnabled(editHost);
         port.setEnabled(enabled);
         pairingPin.setEnabled(enabled);
     }
@@ -282,7 +339,7 @@ public final class MainActivity extends Activity {
                             pairingPin.setHint("已配对，重连时 PIN 可留空");
                         }
                         if (selectedMode == WIFI_CONNECT) {
-                            saved.putString("wifi_host", address);
+                            rememberWifiHost(saved, address);
                         }
                         saved.apply();
                         status.setText("已连接 · " + transport);

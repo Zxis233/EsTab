@@ -2,7 +2,6 @@ package dev.estab.tablet;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.hardware.input.InputManager;
 import android.os.SystemClock;
@@ -22,6 +21,8 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Listener listener;
     private final PenKeyState penKeys = new PenKeyState();
+    private final int borderColor;
+    private final int cursorColor;
     private boolean inRange;
     private boolean contact;
     private int buttonState;
@@ -34,10 +35,12 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
     PenSurface(Context context, Listener listener) {
         super(context);
         this.listener = listener;
+        borderColor = context.getColor(R.color.pen_surface_border);
+        cursorColor = context.getColor(R.color.accent);
         setFocusable(true);
         setFocusableInTouchMode(true);
         setContentDescription("手写笔采集区");
-        setBackgroundColor(Color.rgb(247, 249, 253));
+        setBackgroundColor(context.getColor(R.color.pen_surface_background));
     }
 
     @Override
@@ -266,11 +269,11 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
         super.onDraw(canvas);
         float density = getResources().getDisplayMetrics().density;
         paint.setStyle(Paint.Style.STROKE);
-        paint.setColor(Color.rgb(177, 191, 212));
+        paint.setColor(borderColor);
         paint.setStrokeWidth(density);
         canvas.drawRect(density, density, getWidth() - density, getHeight() - density, paint);
         if (inRange) {
-            paint.setColor(Color.rgb(32, 88, 151));
+            paint.setColor(cursorColor);
             float radius = (contact ? 5 + 5 * Math.max(0, Math.min(1, pressure)) : 6) * density;
             canvas.drawCircle(x, y, radius, paint);
         }
