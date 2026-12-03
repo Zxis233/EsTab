@@ -3,9 +3,16 @@ package dev.estab.tablet;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Bundle;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.util.Log;
 import android.view.Gravity;
@@ -15,21 +22,33 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
+import java.net.Inet4Address;
 import java.util.ArrayDeque;
 
 public final class MainActivity extends Activity {
     private static final String LOG_TAG = "EsTab";
     private static final int LOG_LIMIT = 180;
+    private static final int DEFAULT_PORT = 27183;
+    private static final String USB_HOST = "127.0.0.1";
+    private static final int USB = 0;
+    private static final int WIFI_CONNECT = 1;
+    private static final int WIFI_WAIT = 2;
 
     private final ArrayDeque<String> events = new ArrayDeque<>();
+    private SharedPreferences connections;
+    private Spinner mode;
     private EditText host;
     private EditText port;
+    private EditText pairingPin;
     private Button connect;
     private Button showLog;
     private TextView status;
@@ -43,6 +62,7 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        connections = getSharedPreferences("connections", MODE_PRIVATE);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -51,8 +71,16 @@ public final class MainActivity extends Activity {
 
         LinearLayout toolbar = new LinearLayout(this);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        host = edit("电脑地址", "127.0.0.1", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        port = edit("端口", "27183", InputType.TYPE_CLASS_NUMBER);
+        mode = new Spinner(this);
+        mode.setContentDescription("连接方式");
+        ArrayAdapter<String> modes = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, new String[] {"USB", "Wi-Fi 连接电脑", "Wi-Fi 等待电脑"});
+        modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        mode.setAdapter(modes);
+        mode.setSelection(connections.getInt("link_mode", USB));
+        toolbar.addView(mode, new LinearLayout.LayoutParams(dp(170), -2));
+        host = edit("电脑局域网 IP", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        port = edit("端口", "", InputType.TYPE_CLASS_NUMBER);
         toolbar.addView(host, new LinearLayout.LayoutParams(0, -2, 2));
         toolbar.addView(port, new LinearLayout.LayoutParams(dp(86), -2));
         connect = button("连接", ignored -> toggleConnection());
@@ -60,6 +88,24 @@ public final class MainActivity extends Activity {
         showLog = button("隐藏日志", ignored -> toggleLog());
         toolbar.addView(showLog);
         root.addView(toolbar);
+
+        pairingPin = edit("Windows 显示的 6 位配对 PIN", "",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        pairingPin.setFilters(new InputFilter[] {new InputFilter.LengthFilter(6)});
+        root.addView(pairingPin, new LinearLayout.LayoutParams(-1, -2));
+        mode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View item, int position, long id) {
+                if (link == null) {
+                    refreshConnectionFields();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        refreshConnectionFields();
 
         status = new TextView(this);
         status.setTextSize(14);
@@ -146,12 +192,60 @@ public final class MainActivity extends Activity {
         surface.requestFocus();
     }
 
+    private boolean wifiMode() {
+        return mode.getSelectedItemPosition() == WIFI_CONNECT || wifiWaitMode();
+    }
+
+    private boolean wifiWaitMode() {
+        return mode.getSelectedItemPosition() == WIFI_WAIT;
+    }
+
+    private void refreshConnectionFields() {
+        boolean wifi = wifiMode();
+        boolean wait = wifiWaitMode();
+        host.setHint(wait ? "平板 Wi-Fi IP" : "电脑局域网 IP");
+        host.setText(wait ? wifiAddress() : (wifi ? connections.getString("wifi_host", "") : USB_HOST));
+        port.setText(Integer.toString(connections.getInt(wifi ? "wifi_port" : "usb_port", DEFAULT_PORT)));
+        pairingPin.setVisibility(wifi ? View.VISIBLE : View.GONE);
+        pairingPin.setHint(savedWifiCredential().isEmpty()
+                ? "Windows 显示的 6 位配对 PIN" : "已配对，重连时 PIN 可留空");
+        connect.setText(wait ? "等待连接" : "连接");
+        enableConnectionFields(true);
+    }
+
+    private void enableConnectionFields(boolean enabled) {
+        mode.setEnabled(enabled);
+        host.setEnabled(enabled && mode.getSelectedItemPosition() == WIFI_CONNECT);
+        port.setEnabled(enabled);
+        pairingPin.setEnabled(enabled);
+    }
+
+    private String savedWifiCredential() {
+        return WifiPairing.normalizeCredential(connections.getString("wifi_code", ""));
+    }
+
     private void toggleConnection() {
         if (link != null) {
             disconnect("已断开");
             return;
         }
-        String address = host.getText().toString().trim();
+        int selectedMode = mode.getSelectedItemPosition();
+        boolean wifi = wifiMode();
+        boolean wait = wifiWaitMode();
+        String address = wait ? wifiAddress() : (wifi ? host.getText().toString().trim() : USB_HOST);
+        if (wait) {
+            host.setText(address);
+            if (address.isEmpty()) {
+                status.setText("请先把平板连接到 Wi-Fi");
+                return;
+            }
+        }
+        String pin = pairingPin.getText().toString();
+        if (wifi && !pin.isEmpty() && !WifiPairing.isPin(pin)) {
+            status.setText("请输入 6 位纯数字 PIN");
+            return;
+        }
+        String code = wifi ? (pin.isEmpty() ? savedWifiCredential() : pin) : null;
         int number;
         try {
             number = Integer.parseInt(port.getText().toString().trim());
@@ -163,18 +257,36 @@ public final class MainActivity extends Activity {
             status.setText("请确认电脑地址和端口，等待绘写区准备完成");
             return;
         }
+        if (wifi && code.isEmpty()) {
+            status.setText("请输入 Windows 接收器显示的 6 位 PIN");
+            return;
+        }
+        int connectedPort = number;
+        String transport = wifi ? "Wi-Fi" : "USB";
 
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(host.getWindowToken(), 0);
         surface.requestFocus();
         surface.clearPen();
         byte[] header = Wire.header(surface.getWidth(), surface.getHeight());
-        link = new TabletLink(address, number, header, new TabletLink.Listener() {
+        link = new TabletLink(address, connectedPort, code, wait, header, new TabletLink.Listener() {
             @Override
-            public void onConnected(TabletLink source) {
+            public void onConnected(TabletLink source, String credential) {
                 runOnUiThread(() -> {
                     if (link == source) {
-                        status.setText("已连接 · " + address);
-                        record("TCP 已连接 · " + address);
+                        SharedPreferences.Editor saved = connections.edit()
+                                .putInt("link_mode", selectedMode)
+                                .putInt(wifi ? "wifi_port" : "usb_port", connectedPort);
+                        if (wifi) {
+                            saved.putString("wifi_code", credential);
+                            pairingPin.setText("");
+                            pairingPin.setHint("已配对，重连时 PIN 可留空");
+                        }
+                        if (selectedMode == WIFI_CONNECT) {
+                            saved.putString("wifi_host", address);
+                        }
+                        saved.apply();
+                        status.setText("已连接 · " + transport);
+                        record(transport + " 已连接");
                     }
                 });
             }
@@ -188,8 +300,10 @@ public final class MainActivity extends Activity {
                 });
             }
         });
-        status.setText("连接中…");
+        status.setText(wait ? "等待电脑连接 · " + address + ":" + connectedPort
+                : (wifi ? "正在验证 Wi-Fi 配对…" : "正在连接 USB…"));
         connect.setText("断开");
+        enableConnectionFields(false);
         link.start();
     }
 
@@ -200,9 +314,29 @@ public final class MainActivity extends Activity {
             previous.close();
         }
         surface.clearPen();
-        connect.setText("连接");
+        enableConnectionFields(true);
+        connect.setText(wifiWaitMode() ? "等待连接" : "连接");
         status.setText(reason);
         record(reason);
+    }
+
+    private String wifiAddress() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+            if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                continue;
+            }
+            LinkProperties properties = manager.getLinkProperties(network);
+            if (properties != null) {
+                for (LinkAddress link : properties.getLinkAddresses()) {
+                    if (link.getAddress() instanceof Inet4Address address && !address.isLinkLocalAddress()) {
+                        return address.getHostAddress();
+                    }
+                }
+            }
+        }
+        return "";
     }
 
     @Override

@@ -25,7 +25,7 @@ cargo test -p estab-host win32_pointer_delivery -- --ignored --nocapture
 
 `profiles.toml` 可指定哪枚 Android 笔键充当橡皮，以及另一枚笔键在各前台应用中的快捷键。`primary`、`secondary` 对应 Android 事件中的两枚侧键。去掉 `default_shortcut` 可以只在已配置的应用中发送快捷键。
 
-## 平板到手后
+## USB 连接平板
 
 安装 `dist/estab-diagnostic.apk`，打开界面后直接观察日志。分别测试轻重笔画、两键在悬停和落笔时的按下与松开，以及按住各键点屏时的 MIUI 行为。使用「复制日志」导出记录。
 
@@ -36,11 +36,37 @@ adb reverse tcp:27183 tcp:27183
 ./dist/estab-host.exe serve --profiles profiles.toml
 ```
 
-在平板 App 保持 `127.0.0.1:27183` 并点击「连接」。有多台 ADB 设备时，用 `adb devices -l` 找到 `elish` 平板，再把 `adb reverse` 改为 `adb -s <平板序列号> reverse`。PC 端原型监听回环端口，支持本机模拟和 ADB 转发。局域网连接待联调。
+在平板 App 选择「USB」，保持端口 `27183` 并点击「连接」。有多台 ADB 设备时，用 `adb devices -l` 找到 `elish` 平板，再把 `adb reverse` 改为 `adb -s <平板序列号> reverse`。USB 和本机模拟共用 Windows 回环监听。
 
 小米平板 5 Pro 上，诊断版把 `Xiaomi Smart Pen` 输入设备的 `Page Up` 合并为 `primary`，`Page Down` 合并为 `secondary`。默认 `primary` 是橡皮键，可在配置文件里交换。对应的按键日志带 `XiaomiSmartPen` 标记。
 
 MIUI 13 实测时，两枚侧键可以从悬停前一直按住到抬笔，普通 APK 可同时采集笔尖和按键。按住侧键落笔时，未出现速记或截图。测试副键快捷键时，请先把笔尖悬停在绘写区，再按下副键。
+
+## Wi-Fi 连接平板
+
+让平板和 Windows 电脑接入同一个局域网。电脑可以通过网线接入。安装同版本的 Windows 接收器和 APK。
+
+### 平板主动连接电脑
+
+在项目目录运行下面的命令，把示例地址换成电脑当前的局域网 IPv4 地址。若 Windows 弹出防火墙提示，允许 EsTab 使用专用网络。
+
+```powershell
+./dist/estab-host.exe serve --profiles profiles.toml --wifi 192.168.1.10:27183
+```
+
+在平板选「Wi-Fi 连接电脑」，填电脑 IP 和终端显示的 6 位数字 PIN，点击「连接」。首次成功后 App 会保存连接凭据，下次可以把 PIN 留空。旧版保存过的配对也可直接重连。
+
+### Windows 主动连接平板
+
+平板选「Wi-Fi 等待电脑」时，App 会显示自己的 Wi-Fi IP。在 Windows 运行下面的命令，把示例地址换成这个平板 IP。
+
+```powershell
+./dist/estab-host.exe serve --profiles profiles.toml --tablet 192.168.1.20:27183
+```
+
+在平板填入终端显示的 6 位 PIN，点击「等待连接」。这种连接方向适用于 Windows 入站连接超时的网络。
+
+PIN 用于首次配对。终端提示 PIN 已更新时，输入最新显示的六位数字。Wi-Fi 笔数据在配对通过后经 TLS 1.3 传输。Windows 同时接收一个输入会话。在一端显示断开后，可以使用记住的设置重新连接。Windows 约四秒收不到采样或心跳时会结束当前笔画。
 
 ## 构建
 

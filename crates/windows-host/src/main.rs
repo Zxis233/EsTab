@@ -1,5 +1,6 @@
 mod demo;
 mod profile;
+mod wifi;
 mod windows;
 
 #[cfg(test)]
@@ -9,9 +10,10 @@ use estab_protocol::{Packet, PenFrame, PenState, Phase, SECONDARY, Surface};
 use profile::Profiles;
 use std::{
     env,
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
     thread,
     time::Duration,
 };
@@ -33,15 +35,17 @@ fn run() -> io::Result<()> {
     let mut address: SocketAddr = LOCAL.parse().unwrap();
     let mut dry_run = false;
     let mut profiles = None;
+    let mut wifi_target = None;
 
     match command.as_deref() {
         None | Some("-h" | "--help" | "help") => {
             println!(
-                "EsTab Windows 原型\n\
-                 estab-host serve [--dry-run] [--addr 127.0.0.1:27183] [--profiles profiles.toml]\n\
+                "EsTab Windows {}\n\
+                 estab-host serve [--dry-run] [--addr 127.0.0.1:27183] [--wifi 电脑IP:27183 | --tablet 平板IP:27183] [--profiles profiles.toml]\n\
                  estab-host simulate [--addr 127.0.0.1:27183]\n\
                  estab-host paint-demo\n\
-                 本机模拟时先启动 serve --dry-run，再运行 simulate。"
+                 本机模拟时先启动 serve --dry-run，再运行 simulate。",
+                env!("CARGO_PKG_VERSION")
             );
             return Ok(());
         }
@@ -69,8 +73,36 @@ fn run() -> io::Result<()> {
                     .parse()
                     .map_err(|_| argument("TCP 地址应如 127.0.0.1:27183"))?;
                 if !address.ip().is_loopback() {
-                    return Err(argument("原型 TCP 端口使用回环地址"));
+                    return Err(argument(
+                        "--addr 是 USB 和本机模拟的回环地址，局域网请使用 --wifi 或 --tablet",
+                    ));
                 }
+            }
+            "--wifi" | "--tablet" if serving => {
+                if wifi_target.is_some() {
+                    return Err(argument("--wifi 和 --tablet 请选择一种"));
+                }
+                let endpoint: SocketAddr = args
+                    .next()
+                    .ok_or_else(|| argument("缺少 Wi-Fi 连接地址"))?
+                    .parse()
+                    .map_err(|_| argument("Wi-Fi 地址应如 192.168.1.10:27183"))?;
+                if endpoint.ip().is_unspecified()
+                    || endpoint.ip().is_loopback()
+                    || endpoint.ip().is_multicast()
+                {
+                    return Err(argument(
+                        "请输入电脑或平板的局域网 IP，例如 192.168.1.10:27183",
+                    ));
+                }
+                wifi_target = if arg == "--wifi" {
+                    Some(WifiTarget::Listen(endpoint))
+                } else {
+                    if endpoint.port() == 0 {
+                        return Err(argument("平板端口应为 1–65535"));
+                    }
+                    Some(WifiTarget::Connect(endpoint))
+                };
             }
             _ => return Err(argument(format!("未知选项 {arg}"))),
         }
@@ -79,7 +111,12 @@ fn run() -> io::Result<()> {
         if !dry_run {
             windows::init_dpi()?;
         }
-        serve(address, dry_run, &Profiles::load(profiles.as_deref())?)
+        serve(
+            address,
+            wifi_target,
+            dry_run,
+            Profiles::load(profiles.as_deref())?,
+        )
     } else {
         simulate(address)
     }
@@ -109,70 +146,180 @@ fn simulate(address: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
-fn serve(address: SocketAddr, dry_run: bool, profiles: &Profiles) -> io::Result<()> {
+enum WifiTarget {
+    Listen(SocketAddr),
+    Connect(SocketAddr),
+}
+
+enum WifiEndpoint {
+    Listener(TcpListener),
+    Tablet(SocketAddr),
+}
+
+fn serve(
+    address: SocketAddr,
+    wifi_target: Option<WifiTarget>,
+    dry_run: bool,
+    profiles: Profiles,
+) -> io::Result<()> {
     let listener = TcpListener::bind(address)?;
+    let wifi = wifi_target
+        .map(|target| {
+            let endpoint = match target {
+                WifiTarget::Listen(address) => {
+                    let listener = TcpListener::bind(address).map_err(|error| {
+                        io::Error::other(format!("Wi-Fi 地址 {address} 无法监听: {error}"))
+                    })?;
+                    WifiEndpoint::Listener(listener)
+                }
+                WifiTarget::Connect(address) => WifiEndpoint::Tablet(address),
+            };
+            let (pairing, code) = wifi::WifiPairing::load()?;
+            Ok::<_, io::Error>((endpoint, pairing, code))
+        })
+        .transpose()?;
+    let receiver = Arc::new(Receiver {
+        active: Mutex::new(()),
+        dry_run,
+        profiles,
+    });
     println!(
         "监听 {}{}",
         listener.local_addr()?,
         if dry_run { "（只记录事件）" } else { "" }
     );
+    if let Some((endpoint, mut pairing, code)) = wifi {
+        match &endpoint {
+            WifiEndpoint::Listener(listener) => println!("Wi-Fi 地址 {}", listener.local_addr()?),
+            WifiEndpoint::Tablet(address) => println!("Wi-Fi 将连接平板 {address}"),
+        }
+        println!("Wi-Fi 配对 PIN {code}");
+        let receiver = Arc::clone(&receiver);
+        thread::Builder::new()
+            .name("EsTab Wi-Fi".into())
+            .spawn(move || run_wifi(endpoint, &receiver, &mut pairing))?;
+    }
     for connection in listener.incoming() {
-        let stream = connection?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        if let Err(error) = receive(stream, dry_run, profiles) {
-            eprintln!("会话已结束: {error}");
+        if let Err(error) = receiver.receive_usb(connection?) {
+            eprintln!("USB 会话已结束: {error}");
         }
     }
     Ok(())
 }
 
-fn receive(stream: TcpStream, dry_run: bool, profiles: &Profiles) -> io::Result<()> {
-    let mut reader = BufReader::new(stream);
-    let surface = Surface::read(&mut reader)?;
-    println!(
-        "已连接采样端，绘写区域 {} × {}",
-        surface.width, surface.height
-    );
-    let mut session = Session::new(surface, dry_run)?;
-    let mut pressed = None;
-    let result = (|| {
-        loop {
-            match Packet::read(&mut reader) {
-                Ok(Packet::Heartbeat) => {}
-                Ok(Packet::Sample(sample)) => {
-                    let held = sample.buttons & profiles.shortcut_button != 0;
-                    if sample.in_range {
-                        if pressed.replace(held) == Some(false) && held {
-                            let app = windows::app_name(windows::foreground());
-                            if let Some(chord) = profiles.shortcut_for(app.as_deref()) {
-                                println!(
-                                    "快捷键 {:?} → {}",
-                                    app.as_deref().unwrap_or("默认"),
-                                    chord.text
-                                );
-                                if !dry_run {
-                                    windows::send_shortcut(chord)?;
-                                }
-                            }
-                        }
-                    } else {
-                        pressed = None;
-                    }
-                    for frame in session
-                        .state
-                        .update(sample, sample.buttons & profiles.eraser != 0)
-                    {
-                        session.send(frame)?;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(error) => return Err(error),
+fn run_wifi(endpoint: WifiEndpoint, receiver: &Receiver, pairing: &mut wifi::WifiPairing) {
+    let mut handle = |connection: io::Result<TcpStream>| {
+        if let Err(error) = connection.and_then(|stream| receiver.receive_wifi(stream, pairing)) {
+            eprintln!("Wi-Fi 会话已结束: {error}");
+        }
+    };
+    match endpoint {
+        WifiEndpoint::Listener(listener) => {
+            for connection in listener.incoming() {
+                handle(connection);
             }
         }
-    })();
-    let reset = session.reset();
-    println!("采样端已断开");
-    result.and(reset)
+        WifiEndpoint::Tablet(address) => loop {
+            if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+                handle(Ok(stream));
+            }
+            thread::sleep(Duration::from_millis(800));
+        },
+    }
+}
+
+struct Receiver {
+    active: Mutex<()>,
+    dry_run: bool,
+    profiles: Profiles,
+}
+
+impl Receiver {
+    fn claim(&self) -> io::Result<MutexGuard<'_, ()>> {
+        self.active
+            .try_lock()
+            .map_err(|_| io::Error::other("已有平板连接，请先断开原连接"))
+    }
+
+    fn receive_usb(&self, stream: TcpStream) -> io::Result<()> {
+        let _active = self.claim()?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        self.receive(stream, "USB", false)
+    }
+
+    fn receive_wifi(&self, stream: TcpStream, pairing: &mut wifi::WifiPairing) -> io::Result<()> {
+        let (mut stream, first_pairing) = pairing.authenticate(stream, TIMEOUT)?;
+        let _active = match self.claim() {
+            Ok(guard) => guard,
+            Err(error) => {
+                stream.write_all(&[wifi::BUSY])?;
+                stream.flush()?;
+                return Err(error);
+            }
+        };
+        pairing.finish(&mut stream, first_pairing)?;
+        self.receive(stream, "Wi-Fi", true)
+    }
+
+    fn receive(
+        &self,
+        stream: impl Read + Write,
+        transport: &str,
+        heartbeat_reply: bool,
+    ) -> io::Result<()> {
+        let profiles = &self.profiles;
+        let mut reader = BufReader::new(stream);
+        let surface = Surface::read(&mut reader)?;
+        println!(
+            "已连接采样端，绘写区域 {} × {}（{transport}）",
+            surface.width, surface.height
+        );
+        let mut session = Session::new(surface, self.dry_run)?;
+        let mut pressed = None;
+        let result = (|| {
+            loop {
+                match Packet::read(&mut reader) {
+                    Ok(Packet::Heartbeat) => {
+                        if heartbeat_reply {
+                            reader.get_mut().write_all(&[wifi::HEARTBEAT_ACK])?;
+                            reader.get_mut().flush()?;
+                        }
+                    }
+                    Ok(Packet::Sample(sample)) => {
+                        let held = sample.buttons & profiles.shortcut_button != 0;
+                        if sample.in_range {
+                            if pressed.replace(held) == Some(false) && held {
+                                let app = windows::app_name(windows::foreground());
+                                if let Some(chord) = profiles.shortcut_for(app.as_deref()) {
+                                    println!(
+                                        "快捷键 {:?} → {}",
+                                        app.as_deref().unwrap_or("默认"),
+                                        chord.text
+                                    );
+                                    if !self.dry_run {
+                                        windows::send_shortcut(chord)?;
+                                    }
+                                }
+                            }
+                        } else {
+                            pressed = None;
+                        }
+                        for frame in session
+                            .state
+                            .update(sample, sample.buttons & profiles.eraser != 0)
+                        {
+                            session.send(frame)?;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        })();
+        let reset = session.reset();
+        println!("采样端已断开");
+        result.and(reset)
+    }
 }
 
 struct Session {
