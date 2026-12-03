@@ -1,0 +1,7 @@
+eraser_button = "secondary"
+default_shortcut = "Ctrl+Z"
+
+[shortcuts]
+"mspaint.exe" = "Ctrl+Z"
+"photoshop.exe" = "Ctrl+Z"
+"powerpnt.exe" = "PageDown"

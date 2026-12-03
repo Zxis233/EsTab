@@ -1,0 +1,4 @@
+[package]
+name = "estab-protocol"
+version.workspace = true
+edition.workspace = true
