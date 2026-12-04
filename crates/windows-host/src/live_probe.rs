@@ -4,7 +4,7 @@ use crate::{
     receiver::{Event, Service, TargetMonitor},
     windows,
 };
-use estab_protocol::{PRIMARY, Packet, PenState, Phase, Surface};
+use estab_protocol::{PRIMARY, Packet, PenAngles, PenState, Phase, Surface};
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -42,7 +42,10 @@ fn win32_pointer_delivery() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("No display for the pen input test"))?;
     let scratch = ScratchWindow::new(target)?;
     println!("Testing pen delivery on {}", target.label());
-    eprintln!("Activate the EsTab scratch window to start the pen input test.");
+    unsafe { SetForegroundWindow(scratch.0) };
+    if windows::foreground() != scratch.0 {
+        eprintln!("Activate the EsTab scratch window to start the pen input test.");
+    }
     let limit = Instant::now() + Duration::from_secs(40);
     while windows::foreground() != scratch.0 {
         if Instant::now() >= limit || unsafe { IsWindow(scratch.0) } == 0 {
@@ -111,9 +114,11 @@ fn win32_pointer_delivery() -> io::Result<()> {
         assert!(min <= 100 && max >= 850, "unexpected pressure {min}..{max}");
     });
     drop(pen);
-    if let Some(other) = displays.iter().find(|display| display.id != target.id) {
-        verify_reconnect(&scratch, target, other)?;
-    }
+    let next = displays
+        .iter()
+        .find(|display| display.id != target.id)
+        .unwrap_or(target);
+    verify_reconnect(&scratch, target, next)?;
     Ok(())
 }
 
@@ -141,7 +146,10 @@ fn verify_reconnect(
     };
     let mut tablet = connect_tablet(address, &events, first)?;
     *selection.lock().unwrap() = Some(next.id.clone());
-    send_dot(scratch, &mut tablet, first)?;
+    send_dot(scratch, &mut tablet, first, None)?;
+    send_dot(scratch, &mut tablet, first, Some((4500, 4500, -35, 35)))?;
+    send_dot(scratch, &mut tablet, first, Some((0, 0, 0, 0)))?;
+    send_dot(scratch, &mut tablet, first, None)?;
     drop(tablet);
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(2)),
@@ -150,7 +158,7 @@ fn verify_reconnect(
 
     scratch.move_to(next)?;
     let mut tablet = connect_tablet(address, &events, next)?;
-    send_dot(scratch, &mut tablet, next)?;
+    send_dot(scratch, &mut tablet, next, None)?;
     println!("TCP reconnect: {} → {}", first.label(), next.label());
     Ok(())
 }
@@ -177,6 +185,7 @@ fn send_dot(
     scratch: &ScratchWindow,
     tablet: &mut TcpStream,
     display: &windows::Monitor,
+    angles: Option<(u16, i16, i32, i32)>,
 ) -> io::Result<()> {
     let point = windows::ScreenMap::for_monitor(TABLET_SURFACE, display).point(32768, 32768);
     if windows::foreground() != scratch.0 || !windows::belongs_to(scratch.0, point) {
@@ -184,7 +193,15 @@ fn send_dot(
     }
     RECEIVED.with_borrow_mut(Vec::clear);
     for contact in [false, true, false] {
-        let report = Packet::Sample(demo::sample(32768, 32768, contact, 0, 20000));
+        let mut sample = demo::sample(32768, 32768, contact, 0, 20000);
+        sample.angles =
+            angles.map(
+                |(tilt_centidegrees, orientation_centidegrees, _, _)| PenAngles {
+                    tilt_centidegrees,
+                    orientation_centidegrees,
+                },
+            );
+        let report = Packet::Sample(sample);
         tablet.write_all(&report.encode())?;
         pump(Duration::from_millis(20));
     }
@@ -194,10 +211,22 @@ fn send_dot(
             events
                 .iter()
                 .find(|event| event.pointerInfo.pointerFlags & POINTER_FLAG_DOWN != 0)
-                .map(|event| event.pointerInfo.ptPixelLocation)
+                .copied()
         });
         if let Some(down) = down {
-            assert_eq!((down.x, down.y), (point.x, point.y));
+            let actual = down.pointerInfo.ptPixelLocation;
+            assert_eq!((actual.x, actual.y), (point.x, point.y));
+            let mask = down.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y);
+            let expected_tilt = angles.map_or((0, 0), |(_, _, x, y)| (x, y));
+            println!(
+                "TCP pen down: mask={:#x}, pressure={}, tilt=({}, {})",
+                down.penMask, down.pressure, down.tiltX, down.tiltY
+            );
+            assert_eq!((down.tiltX, down.tiltY), expected_tilt);
+            // Windows can report both tilt axes even when the injected sample omitted them.
+            if angles.is_some() {
+                assert_eq!(mask, PEN_MASK_TILT_X | PEN_MASK_TILT_Y);
+            }
             return Ok(());
         }
         if Instant::now() >= deadline {

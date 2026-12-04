@@ -1,5 +1,5 @@
 use crate::profile::Chord;
-use estab_protocol::{PenFrame, Phase, Surface, Tool};
+use estab_protocol::{PenAngles, PenFrame, Phase, Surface, Tool};
 use std::{
     io,
     mem::size_of,
@@ -65,6 +65,11 @@ impl PenDevice {
         } else {
             0
         };
+        let (tilt_x, tilt_y) = frame.angles.map(tilt_axes).unwrap_or_default();
+        let pen_mask = match frame.angles {
+            Some(_) => PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+            None => PEN_MASK_PRESSURE,
+        };
         let position = POINT {
             x: screen.x - unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },
             y: screen.y - unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) },
@@ -81,8 +86,10 @@ impl PenDevice {
                         ..POINTER_INFO::default()
                     },
                     penFlags: pen_flags,
-                    penMask: PEN_MASK_PRESSURE,
+                    penMask: pen_mask,
                     pressure,
+                    tiltX: tilt_x,
+                    tiltY: tilt_y,
                     ..POINTER_PEN_INFO::default()
                 },
             },
@@ -95,6 +102,23 @@ impl PenDevice {
         }
         Ok(())
     }
+}
+
+fn tilt_axes(angles: PenAngles) -> (i32, i32) {
+    let tilt = (f64::from(angles.tilt_centidegrees) / 100.0).to_radians();
+    let orientation = (f64::from(angles.orientation_centidegrees) / 100.0).to_radians();
+    let (lean, upright) = tilt.sin_cos();
+    let (right, up) = orientation.sin_cos();
+    let project = |direction: f64| {
+        // At 90 degrees, rounding error at a cardinal orientation must not tilt the other axis.
+        if direction.abs() < 1e-12 {
+            0
+        } else {
+            (lean * direction).atan2(upright).to_degrees().round() as i32
+        }
+    };
+    // Android gives the direction the pen points, while Windows uses the direction the shaft leans.
+    (project(-right), project(up))
 }
 
 impl Drop for PenDevice {
@@ -460,6 +484,28 @@ fn os_error(action: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_android_angles_to_signed_windows_tilt() {
+        for (tilt, orientation, expected) in [
+            (0, 4500, (0, 0)),
+            (4500, 0, (0, 45)),
+            (4500, 9000, (-45, 0)),
+            (4500, -9000, (45, 0)),
+            (4500, 18000, (0, -45)),
+            (4500, 4500, (-35, 35)),
+            (9000, 9000, (-90, 0)),
+            (9000, -18000, (0, -90)),
+        ] {
+            assert_eq!(
+                tilt_axes(PenAngles {
+                    tilt_centidegrees: tilt,
+                    orientation_centidegrees: orientation,
+                }),
+                expected,
+            );
+        }
+    }
 
     #[test]
     fn selects_a_saved_display_and_maps_its_negative_desktop_coordinates() {

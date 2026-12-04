@@ -3,6 +3,6 @@ members = ["crates/protocol", "crates/windows-host"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.5"
 edition = "2024"
 

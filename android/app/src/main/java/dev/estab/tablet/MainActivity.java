@@ -31,6 +31,7 @@ import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import java.net.Inet4Address;
 import java.util.ArrayDeque;
@@ -46,6 +47,7 @@ public final class MainActivity extends Activity {
     private static final String LAST_WIFI_HOST = "wifi_host";
     private static final String WIFI_HOST_HISTORY = "wifi_host_history";
     private static final String FULL_PRESSURE = "full_pressure";
+    private static final String SEND_PEN_ANGLES = "send_pen_angles";
     private static final int USB = 0;
     private static final int WIFI_CONNECT = 1;
     private static final int WIFI_WAIT = 2;
@@ -97,7 +99,7 @@ public final class MainActivity extends Activity {
         toolbar.addView(connect);
         showLog = button("显示日志", ignored -> toggleLog());
         toolbar.addView(showLog);
-        toolbar.addView(button("压感设置", ignored -> showPressureSettings()));
+        toolbar.addView(button("笔设置", ignored -> showPenSettings()));
         root.addView(toolbar);
 
         pairingPin = edit("Windows 显示的 6 位配对 PIN", "",
@@ -146,6 +148,7 @@ public final class MainActivity extends Activity {
             }
         });
         surface.setFullPressure(connections.getFloat(FULL_PRESSURE, 0));
+        surface.setSendPenAngles(connections.getBoolean(SEND_PEN_ANGLES, false));
         capture.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         buildLogPanel(capture);
         root.addView(capture, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -183,6 +186,7 @@ public final class MainActivity extends Activity {
         }));
         actions.addView(button("清空", ignored -> {
             events.clear();
+            surface.resetLoggedDevice();
             refreshLog();
         }));
         logPanel.addView(actions);
@@ -205,20 +209,28 @@ public final class MainActivity extends Activity {
         surface.requestFocus();
     }
 
-    private void showPressureSettings() {
+    private void showPenSettings() {
         float saved = connections.getFloat(FULL_PRESSURE, 0);
-        EditText maximum = edit("系统默认量程", PressureMapping.isCustomMaximum(saved)
+        boolean savedAngles = connections.getBoolean(SEND_PEN_ANGLES, false);
+        EditText maximum = edit("满程压感（留空使用系统量程）", PressureMapping.isCustomMaximum(saved)
                 ? Float.toString(saved) : "", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         maximum.setSelectAllOnFocus(true);
-        FrameLayout content = new FrameLayout(this);
+        Switch angles = new Switch(this);
+        angles.setText("倾角与倾斜方向");
+        angles.setChecked(savedAngles);
+        angles.setMinHeight(dp(48));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(24), 0, dp(24), 0);
-        content.addView(maximum, new FrameLayout.LayoutParams(-1, -2));
+        content.addView(maximum, new LinearLayout.LayoutParams(-1, -2));
+        content.addView(angles, new LinearLayout.LayoutParams(-1, -2));
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("满程压感")
-                .setMessage("填入要作为满程的日志 p 值，例如 0.70。")
+                .setTitle("笔设置")
+                .setMessage("满程压感可填日志中的 p 值，例如 0.70。发送倾角需要新版 Windows 接收器。")
                 .setView(content)
-                .setNeutralButton("恢复默认", (window, which) -> saveFullPressure(0))
+                .setNeutralButton("恢复默认压感", (window, which) -> savePenSettings(0, savedAngles))
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", null)
                 .create();
@@ -236,13 +248,13 @@ public final class MainActivity extends Activity {
                 maximum.setError("请输入大于 0 的压感值，例如 0.70");
                 return;
             }
-            saveFullPressure(value);
+            savePenSettings(value, angles.isChecked());
             dialog.dismiss();
         });
     }
 
-    private void saveFullPressure(float maximum) {
-        SharedPreferences.Editor editor = connections.edit();
+    private void savePenSettings(float maximum, boolean sendAngles) {
+        SharedPreferences.Editor editor = connections.edit().putBoolean(SEND_PEN_ANGLES, sendAngles);
         if (maximum > 0) {
             editor.putFloat(FULL_PRESSURE, maximum);
         } else {
@@ -250,6 +262,7 @@ public final class MainActivity extends Activity {
         }
         editor.apply();
         surface.setFullPressure(maximum);
+        surface.setSendPenAngles(sendAngles);
     }
 
     private boolean wifiMode() {

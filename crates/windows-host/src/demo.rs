@@ -49,6 +49,7 @@ pub fn sample(x: u16, y: u16, contact: bool, buttons: u8, pressure: u16) -> Samp
         buttons,
         pressure,
         time_ms: 0,
+        angles: None,
     }
 }
 

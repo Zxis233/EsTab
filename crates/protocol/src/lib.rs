@@ -11,6 +11,7 @@ pub const PRIMARY: u8 = 4;
 pub const SECONDARY: u8 = 8;
 const BUTTONS: u8 = PRIMARY | SECONDARY;
 const FLAGS: u8 = IN_RANGE | CONTACT | BUTTONS;
+const SAMPLE_WITH_ANGLES: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Surface {
@@ -41,6 +42,13 @@ impl Surface {
     }
 }
 
+/// Android stylus angles in hundredths of a degree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PenAngles {
+    pub tilt_centidegrees: u16,
+    pub orientation_centidegrees: i16,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Sample {
     pub x: u16,
@@ -50,6 +58,7 @@ pub struct Sample {
     pub contact: bool,
     pub buttons: u8,
     pub time_ms: u64,
+    pub angles: Option<PenAngles>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,7 +73,26 @@ impl Packet {
         reader.read_exact(&mut bytes)?;
         let flags = bytes[1];
         match bytes[0] {
-            0 if flags & !FLAGS == 0 && (flags & CONTACT == 0 || flags & IN_RANGE != 0) => {
+            0 | SAMPLE_WITH_ANGLES
+                if flags & !FLAGS == 0 && (flags & CONTACT == 0 || flags & IN_RANGE != 0) =>
+            {
+                let angles = if bytes[0] == SAMPLE_WITH_ANGLES {
+                    let mut angles = [0; 4];
+                    reader.read_exact(&mut angles)?;
+                    let tilt_centidegrees = word(&angles[..2]);
+                    let orientation_centidegrees = i16::from_le_bytes([angles[2], angles[3]]);
+                    if tilt_centidegrees > 9000
+                        || !(-18000..=18000).contains(&orientation_centidegrees)
+                    {
+                        return Err(invalid("invalid EsTab pen angles"));
+                    }
+                    Some(PenAngles {
+                        tilt_centidegrees,
+                        orientation_centidegrees,
+                    })
+                } else {
+                    None
+                };
                 Ok(Self::Sample(Sample {
                     in_range: flags & IN_RANGE != 0,
                     contact: flags & CONTACT != 0,
@@ -73,6 +101,7 @@ impl Packet {
                     y: word(&bytes[4..6]),
                     pressure: word(&bytes[6..8]),
                     time_ms: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                    angles,
                 }))
             }
             1 if bytes[1..].iter().all(|&byte| byte == 0) => Ok(Self::Heartbeat),
@@ -80,8 +109,8 @@ impl Packet {
         }
     }
 
-    pub fn encode(self) -> [u8; 16] {
-        let mut bytes = [0; 16];
+    pub fn encode(self) -> Vec<u8> {
+        let mut bytes = vec![0; 16];
         match self {
             Self::Sample(sample) => {
                 bytes[1] = sample.buttons & BUTTONS;
@@ -95,6 +124,11 @@ impl Packet {
                 bytes[4..6].copy_from_slice(&sample.y.to_le_bytes());
                 bytes[6..8].copy_from_slice(&sample.pressure.to_le_bytes());
                 bytes[8..16].copy_from_slice(&sample.time_ms.to_le_bytes());
+                if let Some(angles) = sample.angles {
+                    bytes[0] = SAMPLE_WITH_ANGLES;
+                    bytes.extend_from_slice(&angles.tilt_centidegrees.to_le_bytes());
+                    bytes.extend_from_slice(&angles.orientation_centidegrees.to_le_bytes());
+                }
             }
             Self::Heartbeat => bytes[0] = 1,
         }
@@ -139,13 +173,61 @@ mod tests {
                 contact: true,
                 buttons: PRIMARY,
                 time_ms: 42,
+                angles: None,
             })
         );
         assert_eq!(
-            packet.encode()[0..8],
-            [0, 7, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a]
+            packet.encode(),
+            [
+                0, 7, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 42, 0, 0, 0, 0, 0, 0, 0
+            ]
         );
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn interleaves_angled_and_legacy_samples() {
+        let angled = Packet::Sample(Sample {
+            x: 0x1234,
+            y: 0x5678,
+            pressure: 0x9abc,
+            in_range: true,
+            contact: true,
+            buttons: PRIMARY,
+            time_ms: 42,
+            angles: Some(PenAngles {
+                tilt_centidegrees: 4500,
+                orientation_centidegrees: -9000,
+            }),
+        });
+        let bytes = [
+            2, 7, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 42, 0, 0, 0, 0, 0, 0, 0, 0x94, 0x11, 0xd8,
+            0xdc,
+        ];
+        assert_eq!(angled.encode(), bytes);
+        let legacy = Packet::Sample(Sample {
+            in_range: true,
+            ..Sample::default()
+        });
+        let stream = [bytes.to_vec(), Packet::Heartbeat.encode(), legacy.encode()].concat();
+        let mut reader = stream.as_slice();
+        assert_eq!(Packet::read(&mut reader).unwrap(), angled);
+        assert_eq!(Packet::read(&mut reader).unwrap(), Packet::Heartbeat);
+        assert_eq!(Packet::read(&mut reader).unwrap(), legacy);
+        assert!(reader.is_empty());
+
+        assert_eq!(
+            Packet::read(&mut &bytes[..19]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut invalid_tilt = bytes;
+        invalid_tilt[16..18].copy_from_slice(&9001u16.to_le_bytes());
+        assert_eq!(
+            Packet::read(&mut invalid_tilt.as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

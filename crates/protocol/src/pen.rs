@@ -1,4 +1,4 @@
-use crate::Sample;
+use crate::{PenAngles, Sample};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tool {
@@ -22,6 +22,7 @@ pub struct PenFrame {
     pub x: u16,
     pub y: u16,
     pub pressure: u16,
+    pub angles: Option<PenAngles>,
 }
 
 impl PenFrame {
@@ -36,6 +37,7 @@ impl PenFrame {
             x: sample.x,
             y: sample.y,
             pressure,
+            angles: sample.angles,
         }
     }
 
@@ -43,6 +45,7 @@ impl PenFrame {
         Self {
             phase,
             pressure: 0,
+            angles: None,
             ..self
         }
     }
@@ -69,7 +72,13 @@ impl PenState {
                 self.emit(&mut frames, PenFrame::at(Phase::Move, last.tool, sample));
                 return frames;
             }
-            self.emit(&mut frames, last.as_phase(Phase::Up));
+            self.emit(
+                &mut frames,
+                PenFrame {
+                    angles: sample.angles,
+                    ..last.as_phase(Phase::Up)
+                },
+            );
         }
 
         if let Some(last) = self.last.filter(|frame| frame.tool != desired) {
@@ -79,10 +88,9 @@ impl PenState {
 
         if self.last.is_none() || !sample.contact {
             let hover = PenFrame::at(Phase::Hover, desired, sample);
-            if self
-                .last
-                .is_none_or(|last| last.x != hover.x || last.y != hover.y)
-            {
+            if self.last.is_none_or(|last| {
+                last.x != hover.x || last.y != hover.y || last.angles != hover.angles
+            }) {
                 self.emit(&mut frames, hover);
             }
         }
@@ -161,6 +169,22 @@ mod tests {
             phases(state.update(sample(false), true)),
             [(Up, Pen), (Leave, Pen), (Hover, Eraser),]
         );
+    }
+
+    #[test]
+    fn sends_angle_changes_without_a_change_in_hover_position() {
+        let mut state = PenState::default();
+        let mut hover = sample(false);
+        state.update(hover, false);
+        hover.angles = Some(PenAngles {
+            tilt_centidegrees: 0,
+            orientation_centidegrees: 0,
+        });
+        assert_eq!(state.update(hover, false)[0].angles, hover.angles);
+        hover.angles.as_mut().unwrap().tilt_centidegrees = 4500;
+        assert_eq!(state.update(hover, false)[0].angles, hover.angles);
+        assert!(state.update(hover, false).is_empty());
+        assert_eq!(state.update(sample(false), false)[0].angles, None);
     }
 
     #[test]

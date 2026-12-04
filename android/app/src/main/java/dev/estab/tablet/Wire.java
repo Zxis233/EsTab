@@ -6,6 +6,7 @@ import java.nio.ByteOrder;
 final class Wire {
     private static final int IN_RANGE = 1;
     private static final int CONTACT = 2;
+    private static final int SAMPLE_WITH_ANGLES = 2;
     static final int PRIMARY = 4;
     static final int SECONDARY = 8;
     static final byte[] HEARTBEAT = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -20,13 +21,18 @@ final class Wire {
     }
 
     static byte[] sample(int x, int y, int pressure, boolean inRange, boolean contact,
-            int buttons, long eventTime) {
+            int buttons, long eventTime, boolean hasAngles, int tiltCentidegrees,
+            int orientationCentidegrees) {
         int flags = (buttons & (PRIMARY | SECONDARY))
                 | (inRange ? IN_RANGE : 0) | (contact ? CONTACT : 0);
-        return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
-                .put((byte) 0).put((byte) flags)
+        ByteBuffer report = ByteBuffer.allocate(hasAngles ? 20 : 16).order(ByteOrder.LITTLE_ENDIAN)
+                .put((byte) (hasAngles ? SAMPLE_WITH_ANGLES : 0)).put((byte) flags)
                 .putShort((short) x).putShort((short) y).putShort((short) pressure)
-                .putLong(eventTime).array();
+                .putLong(eventTime);
+        if (hasAngles) {
+            report.putShort((short) tiltCentidegrees).putShort((short) orientationCentidegrees);
+        }
+        return report.array();
     }
 
     private Wire() {

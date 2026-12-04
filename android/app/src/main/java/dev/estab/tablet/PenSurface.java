@@ -30,8 +30,13 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
     private float y;
     private float pressure;
     private float fullPressure;
+    private boolean sendPenAngles;
+    private boolean hasPenAngles;
+    private int tiltCentidegrees;
+    private int orientationCentidegrees;
     private long lastMoveLog;
     private int lastPenDevice = Integer.MIN_VALUE;
+    private int lastPenSource;
 
     PenSurface(Context context, Listener listener) {
         super(context);
@@ -94,17 +99,20 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
         boolean penUp = action == MotionEvent.ACTION_UP
                 || (action == MotionEvent.ACTION_POINTER_UP && penChanged);
         InputDevice.MotionRange range = pressureRange(event);
+        boolean hasAngleAxes = hasAngleAxes(event);
         if (penDown && action == MotionEvent.ACTION_DOWN) {
             requestUnbufferedDispatch(event);
         }
         if (action == MotionEvent.ACTION_MOVE) {
             for (int history = 0; history < event.getHistorySize(); history++) {
+                readPenAngles(event, index, history, hasAngleAxes);
                 emit(event.getHistoricalX(index, history), event.getHistoricalY(index, history),
                         normalizePressure(event.getHistoricalPressure(index, history), range),
                         true, true, buttonState, event.getHistoricalEventTime(history));
             }
         }
         boolean nextContact = penDown || (!penUp && (contact || action == MotionEvent.ACTION_MOVE));
+        readPenAngles(event, index, -1, hasAngleAxes);
         emit(event.getX(index), event.getY(index), normalizePressure(event.getPressure(index), range),
                 true, nextContact, event.getButtonState(), event.getEventTime());
         return true;
@@ -122,6 +130,7 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
                 leave(event.getEventTime());
             }
         } else if (!contact) {
+            readPenAngles(event, index, -1, hasAngleAxes(event));
             emit(event.getX(index), event.getY(index), 0,
                     true, false, event.getButtonState(), event.getEventTime());
         }
@@ -179,11 +188,21 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
         leave(SystemClock.uptimeMillis());
     }
 
+    void resetLoggedDevice() {
+        lastPenDevice = Integer.MIN_VALUE;
+    }
+
     void setFullPressure(float maximum) {
         fullPressure = PressureMapping.isCustomMaximum(maximum) ? maximum : 0;
     }
 
+    void setSendPenAngles(boolean enabled) {
+        sendPenAngles = enabled;
+        hasPenAngles = false;
+    }
+
     private void leave(long time) {
+        hasPenAngles = false;
         if (inRange) {
             emit(x, y, 0, false, false, 0, time);
         }
@@ -206,7 +225,36 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
             int wireButtons = inRange ? penKeys.held() | motionButtons() : 0;
             listener.onSample(Wire.sample(
                     unit(x / (getWidth() - 1)), unit(y / (getHeight() - 1)), unit(pressure),
-                    inRange, contact, wireButtons, eventTime));
+                    inRange, contact, wireButtons, eventTime, inRange && hasPenAngles,
+                    tiltCentidegrees, orientationCentidegrees));
+        }
+    }
+
+    private boolean hasAngleAxes(MotionEvent event) {
+        if (!sendPenAngles) {
+            return false;
+        }
+        InputDevice device = event.getDevice();
+        int source = event.getSource();
+        return device != null
+                && device.getMotionRange(MotionEvent.AXIS_TILT, source) != null
+                && device.getMotionRange(MotionEvent.AXIS_ORIENTATION, source) != null;
+    }
+
+    private void readPenAngles(MotionEvent event, int index, int history, boolean available) {
+        hasPenAngles = false;
+        if (!available) {
+            return;
+        }
+        float tilt = history < 0 ? event.getAxisValue(MotionEvent.AXIS_TILT, index)
+                : event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, index, history);
+        float orientation = history < 0 ? event.getAxisValue(MotionEvent.AXIS_ORIENTATION, index)
+                : event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, index, history);
+        if (Float.isFinite(tilt) && Float.isFinite(orientation)) {
+            tiltCentidegrees = (int) Math.round(Math.max(0, Math.min(90, Math.toDegrees(tilt))) * 100);
+            orientationCentidegrees = (int) Math.round(
+                    Math.max(-180, Math.min(180, Math.toDegrees(orientation))) * 100);
+            hasPenAngles = true;
         }
     }
 
@@ -225,22 +273,38 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
             lastMoveLog = event.getEventTime();
         }
         int index = penIndex >= 0 ? penIndex : event.getActionIndex();
-        if (penIndex >= 0 && event.getDeviceId() != lastPenDevice) {
+        if (penIndex >= 0
+                && (event.getDeviceId() != lastPenDevice || event.getSource() != lastPenSource)) {
             lastPenDevice = event.getDeviceId();
+            lastPenSource = event.getSource();
             InputDevice device = event.getDevice();
             InputDevice.MotionRange range = pressureRange(event);
             listener.onLog("笔设备 " + lastPenDevice + " · "
                     + (device != null ? device.getName() : "未知")
-                    + (range != null ? " · 压力量程 " + range.getMin() + "–" + range.getMax() : ""));
+                    + (range != null ? " · 压力量程 " + range.getMin() + "–" + range.getMax() : "")
+                    + " · AXIS_TILT=" + angleRange(device, lastPenSource, MotionEvent.AXIS_TILT)
+                    + " · AXIS_ORIENTATION=" + angleRange(device, lastPenSource, MotionEvent.AXIS_ORIENTATION));
         }
         int actionButton = action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE
                 ? event.getActionButton() : 0;
-        listener.onLog(String.format(Locale.ROOT,
+        String message = String.format(Locale.ROOT,
                 "%d %s %s dev=%d src=%#x tool=%d p=%.4f xy=%.1f,%.1f keys=%#x edge=%#x history=%d",
                 event.getEventTime(), route, MotionEvent.actionToString(event.getAction()),
                 event.getDeviceId(), event.getSource(), event.getToolType(index),
                 event.getPressure(index), event.getX(index), event.getY(index),
-                event.getButtonState(), actionButton, event.getHistorySize()));
+                event.getButtonState(), actionButton, event.getHistorySize());
+        if (penIndex >= 0) {
+            message += String.format(Locale.ROOT, " tilt=%.2fdeg orientation=%.2fdeg",
+                    Math.toDegrees(event.getAxisValue(MotionEvent.AXIS_TILT, penIndex)),
+                    Math.toDegrees(event.getAxisValue(MotionEvent.AXIS_ORIENTATION, penIndex)));
+        }
+        listener.onLog(message);
+    }
+
+    private static String angleRange(InputDevice device, int source, int axis) {
+        InputDevice.MotionRange range = device == null ? null : device.getMotionRange(axis, source);
+        return range == null ? "未声明" : String.format(Locale.ROOT, "%.2f..%.2fdeg",
+                Math.toDegrees(range.getMin()), Math.toDegrees(range.getMax()));
     }
 
     private static int findPen(MotionEvent event) {
