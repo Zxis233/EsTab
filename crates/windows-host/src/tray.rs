@@ -25,8 +25,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::HDC,
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
-        Controls::{NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR},
-        HiDpi::GetDpiForSystem,
+        Controls::{
+            DRAWITEMSTRUCT, MEASUREITEMSTRUCT, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODT_COMBOBOX,
+        },
+        HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::*,
     },
 };
@@ -816,6 +818,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_ERASEBKGND => return theme::erase(hwnd, w as HDC),
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             return theme::control_colors(message, w as HDC, l as HWND);
+        }
+        WM_MEASUREITEM if l != 0 => {
+            let item = unsafe { &mut *(l as *mut MEASUREITEMSTRUCT) };
+            if item.CtlType == ODT_COMBOBOX {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                item.itemHeight = scaled(COMBO_ITEM_HEIGHT, dpi) as u32;
+                return 1;
+            }
+        }
+        WM_DRAWITEM if l != 0 => {
+            let item = unsafe { &*(l as *const DRAWITEMSTRUCT) };
+            if item.CtlType == ODT_COMBOBOX {
+                theme::combo_item(item);
+                return 1;
+            }
         }
         WM_NOTIFY if l != 0 => {
             let notice = unsafe { &*(l as *const NMHDR) };

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="window_background">#17191E</color>
+    <color name="panel_background">#20242C</color>
+    <color name="pen_surface_background">#101216</color>
+    <color name="pen_surface_border">#556170</color>
+    <color name="accent">#8FB9F3</color>
+    <color name="launcher_background">#205C9B</color>
+</resources>

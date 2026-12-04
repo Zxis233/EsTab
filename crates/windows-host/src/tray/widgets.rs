@@ -46,6 +46,7 @@ pub(super) const TARGET: i32 = 136;
 
 const MIN_CLIENT_WIDTH: i32 = 735;
 const MIN_CLIENT_HEIGHT: i32 = 650;
+pub(super) const COMBO_ITEM_HEIGHT: i32 = 24;
 
 pub(super) struct Widgets {
     window: HWND,
@@ -60,7 +61,9 @@ impl Widgets {
             controls: Vec::new(),
             fonts: [null_mut(); 3],
         };
-        let combos = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP;
+        let combos = (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32
+            | WS_VSCROLL
+            | WS_TABSTOP;
         let edits = ES_AUTOHSCROLL as u32 | WS_TABSTOP;
         let button = WS_TABSTOP;
         let specs = [
@@ -257,7 +260,14 @@ impl Widgets {
                 CONNECTION | PROFILES | STATE => 1,
                 _ => 0,
             };
-            unsafe { SendMessageW(*hwnd, WM_SETFONT, self.fonts[index] as usize, 1) };
+            unsafe {
+                SendMessageW(*hwnd, WM_SETFONT, self.fonts[index] as usize, 1);
+                if matches!(*id, TARGET | MODE | DEVICES | ERASER) {
+                    let height = scaled(COMBO_ITEM_HEIGHT, dpi) as LPARAM;
+                    SendMessageW(*hwnd, CB_SETITEMHEIGHT, 0, height);
+                    SendMessageW(*hwnd, CB_SETITEMHEIGHT, usize::MAX, height);
+                }
+            }
         }
         for font in previous {
             if !font.is_null() {

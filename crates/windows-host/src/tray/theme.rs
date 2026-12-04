@@ -21,11 +21,14 @@ use windows_sys::Win32::{
     UI::{
         Controls::{
             CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
-            CDRF_SKIPDEFAULT, COMBOBOXINFO, GetComboBoxInfo, NMCUSTOMDRAW, SetWindowTheme,
+            CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT, GetComboBoxInfo, NMCUSTOMDRAW,
+            ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+            SetWindowTheme,
         },
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            GetClientRect, GetDlgCtrlID, SendMessageW, WM_CTLCOLORSTATIC, WM_GETFONT,
+            CB_GETLBTEXT, CB_GETLBTEXTLEN, GetClientRect, GetDlgCtrlID, SendMessageW,
+            WM_CTLCOLORSTATIC, WM_GETFONT,
         },
     },
 };
@@ -41,6 +44,7 @@ const TEXT: COLORREF = rgb(226, 231, 239);
 const SECONDARY: COLORREF = rgb(175, 185, 200);
 const DISABLED: COLORREF = rgb(119, 131, 148);
 const ACCENT: COLORREF = rgb(143, 185, 243);
+const COMBO_SELECTION: COLORREF = rgb(35, 67, 110);
 
 struct Brush(HBRUSH);
 
@@ -139,7 +143,9 @@ pub(super) fn control(hwnd: HWND, kind: &str) {
             ..COMBOBOXINFO::default()
         };
         if unsafe { GetComboBoxInfo(hwnd, &mut combo) } != 0 && !combo.hwndList.is_null() {
-            set_theme(combo.hwndList, "DarkMode_Explorer");
+            // Let WM_CTLCOLORLISTBOX paint the popup background between the owner-drawn rows.
+            let unthemed = wide("");
+            unsafe { SetWindowTheme(combo.hwndList, unthemed.as_ptr(), unthemed.as_ptr()) };
         }
     }
 }
@@ -174,6 +180,61 @@ pub(super) fn control_colors(message: u32, dc: HDC, control: HWND) -> LRESULT {
         SetBkMode(dc, mode as i32);
     }
     brush.with(|brush| brush.handle() as LRESULT)
+}
+
+pub(super) fn combo_item(draw: &DRAWITEMSTRUCT) {
+    let dc = draw.hDC;
+    let saved = unsafe { SaveDC(dc) };
+    if saved == 0 {
+        return;
+    }
+
+    let state = draw.itemState;
+    let disabled = state & ODS_DISABLED != 0;
+    let highlighted = !disabled && state & (ODS_SELECTED | ODS_COMBOBOXEDIT) == ODS_SELECTED;
+    let fill = if highlighted { COMBO_SELECTION } else { FIELD };
+    let text = if disabled { DISABLED } else { TEXT };
+
+    unsafe {
+        let brush = GetStockObject(DC_BRUSH);
+        SetDCBrushColor(dc, fill);
+        FillRect(dc, &draw.rcItem, brush);
+
+        let control = draw.hwndItem;
+        if draw.itemID != u32::MAX {
+            let item = draw.itemID as usize;
+            let length = SendMessageW(control, CB_GETLBTEXTLEN, item, 0);
+            if length > 0 {
+                let mut label = vec![0u16; length as usize + 1];
+                let copied = SendMessageW(control, CB_GETLBTEXT, item, label.as_mut_ptr() as isize);
+                if copied > 0 {
+                    let font = SendMessageW(control, WM_GETFONT, 0, 0);
+                    if font != 0 {
+                        SelectObject(dc, font as _);
+                    }
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetTextColor(dc, text);
+                    let mut bounds = draw.rcItem;
+                    let inset = scaled(6, GetDpiForWindow(control).max(96));
+                    bounds.left += inset;
+                    bounds.right -= inset;
+                    DrawTextW(
+                        dc,
+                        label.as_ptr(),
+                        copied as i32,
+                        &mut bounds,
+                        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
+
+        if state & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+            SetDCBrushColor(dc, ACCENT);
+            FrameRect(dc, &draw.rcItem, brush);
+        }
+        RestoreDC(dc, saved);
+    }
 }
 
 pub(super) fn button(draw: &NMCUSTOMDRAW) -> LRESULT {
