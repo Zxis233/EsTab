@@ -1,7 +1,7 @@
 use crate::{
     adb,
     profile::{Config, ProfileStore, Profiles},
-    receiver::{Event, Service, WifiTarget},
+    receiver::{Event, Service, TargetMonitor, WifiTarget},
     storage,
 };
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::{
     env, fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub tablet_ip: String,
     pub port: u16,
     pub usb_serial: Option<String>,
+    pub target_monitor: Option<String>,
 }
 
 impl Default for Settings {
@@ -41,6 +42,7 @@ impl Default for Settings {
             tablet_ip: String::new(),
             port: 27183,
             usb_serial: None,
+            target_monitor: None,
         }
     }
 }
@@ -115,6 +117,7 @@ pub(crate) enum Command {
     Start(Settings, Option<adb::Device>),
     Stop,
     RefreshPin,
+    SaveTargetMonitor(Option<String>),
     Save(Config),
     Exit,
 }
@@ -123,6 +126,7 @@ pub(crate) enum Notice {
     Devices(io::Result<Vec<adb::Device>>),
     Started(io::Result<Option<String>>),
     Event(Event),
+    MonitorSaveFailed(io::Error),
     Saved(io::Result<()>),
     Stopped(Option<String>),
     Finished,
@@ -130,6 +134,7 @@ pub(crate) enum Notice {
 
 pub(crate) struct DesktopWorker {
     commands: mpsc::Sender<Command>,
+    target_monitor: TargetMonitor,
     pub notices: mpsc::Receiver<Notice>,
     thread: Option<JoinHandle<()>>,
 }
@@ -139,10 +144,13 @@ impl DesktopWorker {
         profile_path: PathBuf,
         initial: Profiles,
         settings_path: PathBuf,
+        target: Option<String>,
         dry_run: bool,
     ) -> io::Result<Self> {
         let (commands, requests) = mpsc::channel();
         let (sender, notices) = mpsc::channel();
+        let target_monitor = Arc::new(Mutex::new(target));
+        let worker_target = Arc::clone(&target_monitor);
         let thread = thread::Builder::new()
             .name("EsTab 设置".into())
             .spawn(move || {
@@ -152,11 +160,13 @@ impl DesktopWorker {
                     profile_path,
                     settings_path,
                     initial,
+                    worker_target,
                     dry_run,
                 );
             })?;
         Ok(Self {
             commands,
+            target_monitor,
             notices,
             thread: Some(thread),
         })
@@ -164,6 +174,11 @@ impl DesktopWorker {
 
     pub(crate) fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    pub(crate) fn set_target_monitor(&self, target: Option<String>) {
+        *self.target_monitor.lock().unwrap() = target.clone();
+        self.send(Command::SaveTargetMonitor(target));
     }
 }
 
@@ -187,6 +202,7 @@ impl Running {
         settings: &Settings,
         device: Option<&adb::Device>,
         profiles: Arc<ProfileStore>,
+        target_monitor: TargetMonitor,
         dry_run: bool,
     ) -> io::Result<Self> {
         let (service, events) = Service::start(
@@ -194,6 +210,7 @@ impl Running {
             settings.wifi_target()?,
             dry_run,
             profiles,
+            target_monitor,
         )?;
         let forward = match (settings.mode, device, dry_run) {
             (Mode::Usb, Some(device), false) => adb::Forward::open(device, settings.port)?,
@@ -213,6 +230,7 @@ fn run(
     profile_path: PathBuf,
     settings_path: PathBuf,
     initial: Profiles,
+    target_monitor: TargetMonitor,
     dry_run: bool,
 ) {
     let profiles = Arc::new(ProfileStore::new(initial));
@@ -246,6 +264,7 @@ fn run(
                     &settings,
                     device.as_ref(),
                     Arc::clone(&profiles),
+                    Arc::clone(&target_monitor),
                     dry_run,
                 )
                 .map(|session| {
@@ -271,6 +290,17 @@ fn run(
                     session.service.refresh_pin();
                 }
             }
+            Ok(Command::SaveTargetMonitor(target)) => {
+                if !dry_run {
+                    let result = Settings::load(&settings_path).and_then(|mut saved| {
+                        saved.target_monitor = target;
+                        storage::write_toml(&settings_path, &saved)
+                    });
+                    if let Err(error) = result {
+                        let _ = notices.send(Notice::MonitorSaveFailed(error));
+                    }
+                }
+            }
             Ok(Command::Save(config)) => {
                 let result = Profiles::from_config(&config).and_then(|mappings| {
                     storage::write_toml(&profile_path, &config)?;
@@ -285,4 +315,39 @@ fn run(
     }
     drop(running);
     let _ = notices.send(Notice::Finished);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selecting_a_screen_saves_it_without_starting_the_receiver() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("desktop.toml");
+        let initial = Settings {
+            mode: Mode::Listen,
+            pc_ip: "192.0.2.2".into(),
+            port: 27184,
+            ..Settings::default()
+        };
+        storage::write_toml(&path, &initial).unwrap();
+        let worker = DesktopWorker::new(
+            folder.path().join("profiles.toml"),
+            Profiles::load(None).unwrap(),
+            path.clone(),
+            initial.target_monitor,
+            false,
+        )
+        .unwrap();
+        let selected = Some(r"\\?\DISPLAY#ABC".to_owned());
+        worker.set_target_monitor(selected.clone());
+        drop(worker);
+
+        let stored = Settings::load(&path).unwrap();
+        assert_eq!(stored.target_monitor, selected);
+        assert_eq!(stored.mode, initial.mode);
+        assert_eq!(stored.pc_ip, initial.pc_ip);
+        assert_eq!(stored.port, initial.port);
+    }
 }

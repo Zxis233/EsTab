@@ -1,7 +1,7 @@
 use crate::{
     profile::ProfileStore,
     wifi,
-    windows::{self, PenDevice, ScreenMap},
+    windows::{self, Monitor, PenDevice, ScreenMap},
 };
 use estab_protocol::{Packet, PenFrame, PenState, Phase, Surface};
 use std::{
@@ -18,6 +18,7 @@ use std::{
 
 pub(crate) const LOCAL: &str = "127.0.0.1:27183";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) type TargetMonitor = Arc<Mutex<Option<String>>>;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WifiTarget {
@@ -54,7 +55,7 @@ pub(crate) enum Event {
     Pin(String),
     PinUsed,
     Pairing,
-    Connected(Transport, Option<SocketAddr>, Surface),
+    Connected(Transport, Option<SocketAddr>, Surface, Option<String>),
     Disconnected,
     Problem(Transport, String),
     Trace(String),
@@ -71,12 +72,17 @@ impl Event {
                 println!("Wi-Fi 将连接平板 {address}")
             }
             Self::Pin(pin) => println!("Wi-Fi 配对 PIN {pin}"),
-            Self::Connected(transport, _, surface) => println!(
-                "已连接采样端，绘写区域 {} × {}（{}）",
-                surface.width,
-                surface.height,
-                transport.label()
-            ),
+            Self::Connected(transport, _, surface, display) => {
+                let display = display
+                    .map(|label| format!(" · {label}"))
+                    .unwrap_or_default();
+                println!(
+                    "已连接采样端，绘写区域 {} × {}（{}）{display}",
+                    surface.width,
+                    surface.height,
+                    transport.label()
+                );
+            }
             Self::Disconnected => println!("采样端已断开"),
             Self::Problem(transport, detail) => {
                 eprintln!("{} 会话已结束: {detail}", transport.label())
@@ -165,6 +171,7 @@ impl Service {
         wifi_target: Option<WifiTarget>,
         dry_run: bool,
         profiles: Arc<ProfileStore>,
+        target_monitor: TargetMonitor,
     ) -> io::Result<(Self, mpsc::Receiver<Event>)> {
         let usb = TcpListener::bind(usb_address).map_err(|error| {
             io::Error::other(format!("USB 地址 {usb_address} 无法监听: {error}"))
@@ -190,7 +197,7 @@ impl Service {
 
         let control = Arc::new(Control::default());
         let (events, receive_events) = mpsc::channel();
-        let receiver = Arc::new(Receiver::new(profiles, dry_run, events));
+        let receiver = Arc::new(Receiver::new(profiles, dry_run, events, target_monitor));
         let mut service = Self {
             control: Arc::clone(&control),
             workers: Vec::new(),
@@ -326,15 +333,22 @@ pub(crate) struct Receiver {
     active: Mutex<()>,
     dry_run: bool,
     profiles: Arc<ProfileStore>,
+    target_monitor: TargetMonitor,
     events: Sender<Event>,
 }
 
 impl Receiver {
-    pub(crate) fn new(profiles: Arc<ProfileStore>, dry_run: bool, events: Sender<Event>) -> Self {
+    pub(crate) fn new(
+        profiles: Arc<ProfileStore>,
+        dry_run: bool,
+        events: Sender<Event>,
+        target_monitor: TargetMonitor,
+    ) -> Self {
         Self {
             active: Mutex::new(()),
             dry_run,
             profiles,
+            target_monitor,
             events,
         }
     }
@@ -389,19 +403,30 @@ impl Receiver {
         let mut profiles = self.profiles.snapshot();
         let mut reader = BufReader::new(stream);
         let surface = Surface::read(&mut reader)?;
-        let mut session = Session::new(surface, self.dry_run, &self.events)?;
-        emit(&self.events, Event::Connected(transport, peer, surface));
+        let preferred = self.target_monitor.lock().unwrap().clone();
+        let (mut session, display) =
+            Session::new(surface, self.dry_run, preferred.as_deref(), &self.events)?;
+        emit(
+            &self.events,
+            Event::Connected(transport, peer, surface, display),
+        );
         let mut pressed = None;
         let result = (|| {
             loop {
-                match Packet::read(&mut reader) {
-                    Ok(Packet::Heartbeat) => {
+                let packet = match Packet::read(&mut reader) {
+                    Ok(packet) => packet,
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                session.check_display()?;
+                match packet {
+                    Packet::Heartbeat => {
                         if matches!(transport, Transport::Wifi) {
                             reader.get_mut().write_all(&[wifi::HEARTBEAT_ACK])?;
                             reader.get_mut().flush()?;
                         }
                     }
-                    Ok(Packet::Sample(sample)) => {
+                    Packet::Sample(sample) => {
                         if sample.in_range && !sample.contact && sample.buttons == 0 {
                             let latest = self.profiles.snapshot();
                             if !Arc::ptr_eq(&profiles, &latest) {
@@ -437,8 +462,6 @@ impl Receiver {
                             session.send(frame)?;
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                    Err(error) => return Err(error),
                 }
             }
         })();
@@ -450,28 +473,53 @@ impl Receiver {
 
 struct Session<'a> {
     state: PenState,
-    device: Option<(PenDevice, ScreenMap)>,
+    device: Option<(PenDevice, ScreenMap, Monitor)>,
     pressure_range: Option<(u16, u16)>,
     events: &'a Sender<Event>,
 }
 
 impl<'a> Session<'a> {
-    fn new(surface: Surface, dry_run: bool, events: &'a Sender<Event>) -> io::Result<Self> {
-        let device = if dry_run {
-            None
+    fn new(
+        surface: Surface,
+        dry_run: bool,
+        preferred: Option<&str>,
+        events: &'a Sender<Event>,
+    ) -> io::Result<(Self, Option<String>)> {
+        let (device, label) = if dry_run {
+            (None, None)
         } else {
-            Some((PenDevice::new()?, ScreenMap::primary(surface)))
+            let displays = windows::monitors()?;
+            let (monitor, fallback) = windows::target_monitor(&displays, preferred)?;
+            let label = if fallback {
+                format!("暂用 {}", monitor.label())
+            } else {
+                monitor.label()
+            };
+            let map = ScreenMap::for_monitor(surface, monitor);
+            (Some((PenDevice::new()?, map, monitor.clone())), Some(label))
         };
-        Ok(Self {
-            state: PenState::default(),
-            device,
-            pressure_range: None,
-            events,
-        })
+        Ok((
+            Self {
+                state: PenState::default(),
+                device,
+                pressure_range: None,
+                events,
+            },
+            label,
+        ))
+    }
+
+    fn check_display(&self) -> io::Result<()> {
+        if let Some((_, _, monitor)) = &self.device
+            && !monitor.is_current()
+        {
+            return Err(io::Error::other("目标屏幕布局已变化，请重新连接平板"));
+        }
+        Ok(())
     }
 
     fn send(&mut self, frame: PenFrame) -> io::Result<()> {
-        if let Some((device, map)) = &self.device {
+        if let Some((device, map, _)) = &self.device {
             return device.send(frame, map.point(frame.x, frame.y));
         }
         match frame.phase {
@@ -523,6 +571,7 @@ mod tests {
             None,
             true,
             Arc::clone(&profiles),
+            TargetMonitor::default(),
         )
         .unwrap();
         let Ok(Event::Listening(address, _)) = events.recv_timeout(Duration::from_secs(2)) else {

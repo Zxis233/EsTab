@@ -97,7 +97,8 @@ pub fn run() -> io::Result<()> {
             windows::init_dpi()?;
         }
         let profiles = Arc::new(ProfileStore::new(Profiles::load(profiles.as_deref())?));
-        let (_service, events) = Service::start(address, wifi_target, dry_run, profiles)?;
+        let (_service, events) =
+            Service::start(address, wifi_target, dry_run, profiles, Default::default())?;
         for event in events {
             event.print();
         }

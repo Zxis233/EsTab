@@ -373,6 +373,7 @@ mod tests {
             Arc::new(ProfileStore::new(Profiles::load(None).unwrap())),
             true,
             events,
+            Default::default(),
         );
         for cut_during_stroke in [true, false] {
             let windows = TcpStream::connect(address).unwrap();

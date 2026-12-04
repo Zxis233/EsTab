@@ -88,7 +88,13 @@ fn run_window() -> io::Result<()> {
     let profile_path = desktop::profile_path(profile_override)?;
     let config = Config::load(profile_path.is_file().then_some(Path::new(&profile_path)))?;
     let profiles = Profiles::from_config(&config)?;
-    let worker = DesktopWorker::new(profile_path.clone(), profiles, settings_path, dry_run)?;
+    let worker = DesktopWorker::new(
+        profile_path.clone(),
+        profiles,
+        settings_path,
+        settings.target_monitor.clone(),
+        dry_run,
+    )?;
 
     let instance = unsafe { GetModuleHandleW(null_mut()) };
     let class = WNDCLASSW {
@@ -212,6 +218,7 @@ struct App {
     config: Config,
     settings: Settings,
     devices: Vec<adb::Device>,
+    monitors: Vec<windows::Monitor>,
     phase: Phase,
     pin: Option<String>,
     show_pin: bool,
@@ -240,6 +247,7 @@ impl App {
             settings,
             dry_run,
             devices: Vec::new(),
+            monitors: Vec::new(),
             phase: Phase::Stopped,
             pin: None,
             show_pin: false,
@@ -270,6 +278,7 @@ impl App {
             },
         );
         self.update_devices(Vec::new());
+        self.refresh_monitors();
         self.show_mode();
         self.refresh_rules(None);
         if self.settings.mode == Mode::Usb && !self.dry_run {
@@ -296,6 +305,7 @@ impl App {
         }
         self.ui
             .enabled(TOGGLE, self.phase.can_toggle() && !self.exiting);
+        self.ui.enabled(TARGET, !self.exiting);
         self.ui.enabled(DISCOVER, stopped && !self.discovering);
         self.ui.set(
             DISCOVER,
@@ -415,6 +425,53 @@ impl App {
             self.worker.send(Command::Discover);
             self.refresh();
         }
+    }
+
+    fn refresh_monitors(&mut self) {
+        match windows::monitors() {
+            Ok(monitors) => self.monitors = monitors,
+            Err(error) => self
+                .ui
+                .set(FEEDBACK, &format!("无法读取屏幕列表 · {error}")),
+        }
+        self.ui.combo_reset(TARGET);
+        self.ui.combo_push(TARGET, "跟随 Windows 主屏");
+        for monitor in &self.monitors {
+            self.ui.combo_push(TARGET, &monitor.label());
+        }
+        let selected = self.settings.target_monitor.as_deref().map_or(0, |id| {
+            if let Some(index) = self
+                .monitors
+                .iter()
+                .position(|item| item.id.eq_ignore_ascii_case(id))
+            {
+                index + 1
+            } else {
+                self.ui.combo_push(TARGET, "已选屏幕不可用 · 暂用主屏");
+                self.monitors.len() + 1
+            }
+        });
+        self.ui.combo_pick(TARGET, selected);
+    }
+
+    fn change_target(&mut self) {
+        if self.exiting {
+            return;
+        }
+        let index = self.ui.combo_index(TARGET);
+        let target = if index == 0 {
+            None
+        } else if let Some(monitor) = self.monitors.get(index - 1) {
+            Some(monitor.id.clone())
+        } else {
+            return;
+        };
+        if self.settings.target_monitor == target {
+            return;
+        }
+        self.settings.target_monitor = target.clone();
+        self.worker.set_target_monitor(target);
+        self.ui.set(FEEDBACK, "目标屏幕将在平板下次连接时生效。");
     }
 
     fn toggle_receiver(&mut self) {
@@ -543,7 +600,8 @@ impl App {
         self.refresh();
     }
 
-    fn show(&self) {
+    fn show(&mut self) {
+        self.refresh_monitors();
         unsafe {
             ShowWindow(
                 self.window,
@@ -600,6 +658,10 @@ impl App {
                     }
                 },
                 Notice::Event(event) => self.handle_event(event),
+                Notice::MonitorSaveFailed(error) => {
+                    self.ui
+                        .set(FEEDBACK, &format!("目标屏幕未能保存 · {error}"));
+                }
                 Notice::Saved(result) => {
                     self.saving = false;
                     match result {
@@ -645,19 +707,18 @@ impl App {
             Event::Pin(pin) => self.pin = Some(pin),
             Event::PinUsed => self.pin = None,
             Event::Pairing if self.phase == Phase::Waiting => self.phase = Phase::Pairing,
-            Event::Connected(transport, peer, surface) => {
+            Event::Connected(transport, peer, surface, display) => {
                 self.phase = Phase::Connected;
                 let peer = peer
                     .map(|peer| format!(" · {}", peer.ip()))
                     .unwrap_or_default();
+                let area = display.map_or_else(
+                    || format!("绘写区域 {} × {}", surface.width, surface.height),
+                    |label| format!("目标屏幕 · {label}"),
+                );
                 self.ui.set(
                     DETAIL,
-                    &format!(
-                        "{} 已连接{peer} · 绘写区域 {} × {}",
-                        transport.label(),
-                        surface.width,
-                        surface.height
-                    ),
+                    &format!("{} 已连接{peer} · {area}", transport.label()),
                 );
             }
             Event::Disconnected => {
@@ -676,6 +737,10 @@ impl App {
     fn command(&mut self, id: i32, notification: u32) {
         if id == MODE && notification == CBN_SELCHANGE {
             self.change_mode();
+        } else if id == TARGET && notification == CBN_SELCHANGE {
+            self.change_target();
+        } else if id == TARGET && notification == CBN_DROPDOWN {
+            self.refresh_monitors();
         } else if id == RULES && notification == LBN_SELCHANGE {
             self.select_rule();
         } else if notification == BN_CLICKED {
@@ -787,6 +852,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.ui.layout();
             }
             WM_TIMER if w == TIMER => app.poll(),
+            WM_DISPLAYCHANGE => app.refresh_monitors(),
             WM_COMMAND => app.command((w & 0xffff) as i32, ((w >> 16) & 0xffff) as u32),
             WM_CLOSE => {
                 if app.icon.can_hide() {
@@ -864,6 +930,7 @@ mod tests {
             path.clone(),
             Profiles::from_config(&config).unwrap(),
             folder.path().join("desktop.toml"),
+            None,
             true,
         )
         .unwrap();

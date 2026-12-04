@@ -1,8 +1,18 @@
 use crate::profile::Chord;
 use estab_protocol::{PenFrame, Phase, Surface, Tool};
-use std::{io, mem::size_of, path::Path, ptr::null_mut};
+use std::{
+    io,
+    mem::size_of,
+    path::Path,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HWND, POINT},
+    Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
+    Graphics::Gdi::{
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW,
+        EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        MONITORINFOEXW,
+    },
     System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
@@ -93,6 +103,159 @@ impl Drop for PenDevice {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Monitor {
+    pub id: String,
+    handle: HMONITOR,
+    device: String,
+    pub primary: bool,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Monitor {
+    fn number(&self) -> &str {
+        self.device
+            .strip_prefix(r"\\.\DISPLAY")
+            .unwrap_or(&self.device)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let role = if self.primary { "（主屏）" } else { "" };
+        format!(
+            "屏幕 {}{role} · {} × {}",
+            self.number(),
+            self.width,
+            self.height
+        )
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        if unsafe { GetMonitorInfoW(self.handle, &mut info) } == 0 {
+            return false;
+        }
+        let bounds = info.rcMonitor;
+        bounds.left == self.left
+            && bounds.top == self.top
+            && bounds.right == self.left + self.width
+            && bounds.bottom == self.top + self.height
+    }
+}
+
+pub(crate) fn monitors() -> io::Result<Vec<Monitor>> {
+    let mut displays: Vec<Monitor> = Vec::new();
+    // EnumDisplayMonitors calls the callback synchronously on this thread.
+    if unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect_monitor),
+            (&raw mut displays) as LPARAM,
+        )
+    } == 0
+    {
+        return Err(os_error("EnumDisplayMonitors"));
+    }
+    displays.sort_by_key(|display| {
+        (
+            !display.primary,
+            display.number().parse::<u32>().unwrap_or(u32::MAX),
+        )
+    });
+    Ok(displays)
+}
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    displays: LPARAM,
+) -> i32 {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } == 0 {
+        return 1;
+    }
+    let bounds = info.monitorInfo.rcMonitor;
+    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    if width < 1 || height < 1 {
+        return 1;
+    }
+    let device = wide_string(&info.szDevice);
+    let id = monitor_id(&info.szDevice).unwrap_or_else(|| device.clone());
+    unsafe { &mut *(displays as *mut Vec<Monitor>) }.push(Monitor {
+        id,
+        handle: monitor,
+        device,
+        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        left: bounds.left,
+        top: bounds.top,
+        width,
+        height,
+    });
+    1
+}
+
+fn wide_string(text: &[u16]) -> String {
+    let count = text
+        .iter()
+        .position(|&value| value == 0)
+        .unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..count])
+}
+
+fn monitor_id(device: &[u16]) -> Option<String> {
+    for index in 0.. {
+        let mut display = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..DISPLAY_DEVICEW::default()
+        };
+        if unsafe {
+            EnumDisplayDevicesW(
+                device.as_ptr(),
+                index,
+                &mut display,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        } == 0
+        {
+            break;
+        }
+        if display.StateFlags & (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_MIRRORING_DRIVER)
+            == DISPLAY_DEVICE_ACTIVE
+            && display.DeviceID[0] != 0
+        {
+            return Some(wide_string(&display.DeviceID));
+        }
+    }
+    None
+}
+
+pub(crate) fn target_monitor<'a>(
+    displays: &'a [Monitor],
+    preferred: Option<&str>,
+) -> io::Result<(&'a Monitor, bool)> {
+    if let Some(monitor) = preferred.and_then(|id| {
+        displays
+            .iter()
+            .find(|item| item.id.eq_ignore_ascii_case(id))
+    }) {
+        return Ok((monitor, false));
+    }
+    displays
+        .iter()
+        .find(|item| item.primary)
+        .or_else(|| displays.first())
+        .map(|monitor| (monitor, preferred.is_some()))
+        .ok_or_else(|| io::Error::other("找不到可映射的屏幕"))
+}
+
 #[derive(Clone, Copy)]
 pub struct ScreenMap {
     pub left: i32,
@@ -104,12 +267,12 @@ pub struct ScreenMap {
 }
 
 impl ScreenMap {
-    pub fn primary(surface: Surface) -> Self {
+    pub(crate) fn for_monitor(surface: Surface, monitor: &Monitor) -> Self {
         Self {
-            left: 0,
-            top: 0,
-            width: unsafe { GetSystemMetrics(SM_CXSCREEN) },
-            height: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            left: monitor.left,
+            top: monitor.top,
+            width: monitor.width,
+            height: monitor.height,
             source_width: f64::from(surface.width),
             source_height: f64::from(surface.height),
         }
@@ -292,4 +455,57 @@ pub fn belongs_to(window: HWND, point: POINT) -> bool {
 
 fn os_error(action: &str) -> io::Error {
     io::Error::other(format!("{action}: {}", io::Error::last_os_error()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_a_saved_display_and_maps_its_negative_desktop_coordinates() {
+        let primary = Monitor {
+            id: "primary".into(),
+            handle: null_mut(),
+            device: r"\\.\DISPLAY2".into(),
+            primary: true,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let portrait = Monitor {
+            id: "portrait".into(),
+            device: r"\\.\DISPLAY1".into(),
+            primary: false,
+            left: -1080,
+            top: -370,
+            width: 1080,
+            height: 1920,
+            ..primary.clone()
+        };
+        let displays = [portrait.clone(), primary.clone()];
+
+        assert_eq!(target_monitor(&displays, None).unwrap(), (&primary, false));
+        assert_eq!(
+            target_monitor(&displays, Some("disconnected")).unwrap(),
+            (&primary, true)
+        );
+        let (target, fallback) = target_monitor(&displays, Some("PORTRAIT")).unwrap();
+        assert_eq!(target, &portrait);
+        assert!(!fallback);
+
+        let map = ScreenMap::for_monitor(
+            Surface {
+                width: 1280,
+                height: 800,
+            },
+            target,
+        );
+        let first = map.point(0, 0);
+        let last = map.point(u16::MAX, u16::MAX);
+        let center = map.point(32768, 32768);
+        assert_eq!((first.x, first.y), (-1080, -370));
+        assert_eq!((last.x, last.y), (-1, 1549));
+        assert_eq!((center.x, center.y), (-540, 590));
+    }
 }

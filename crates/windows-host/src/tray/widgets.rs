@@ -41,6 +41,8 @@ pub(super) const REMOVE: i32 = 131;
 pub(super) const FILE: i32 = 132;
 pub(super) const FEEDBACK: i32 = 133;
 pub(super) const SAVE: i32 = 134;
+pub(super) const TARGET_LABEL: i32 = 135;
+pub(super) const TARGET: i32 = 136;
 
 const MIN_CLIENT_WIDTH: i32 = 735;
 const MIN_CLIENT_HEIGHT: i32 = 650;
@@ -72,6 +74,8 @@ impl Widgets {
                 0,
             ),
             (CONNECTION, "STATIC", "连接", 0, 0),
+            (TARGET_LABEL, "STATIC", "目标屏幕", 0, 0),
+            (TARGET, "COMBOBOX", "", combos, 0),
             (MODE_LABEL, "STATIC", "连接方式", 0, 0),
             (MODE, "COMBOBOX", "", combos, 0),
             (PORT_LABEL, "STATIC", "端口", 0, 0),
@@ -285,7 +289,9 @@ impl Widgets {
         place(TITLE, 24, 13, 260, 41);
         place(STATE, right - 290, 21, 290, 31);
         place(DETAIL, 24, 62, right - 24, 25);
-        place(CONNECTION, 24, 101, 360, 27);
+        place(CONNECTION, 24, 101, 240, 27);
+        place(TARGET_LABEL, 338, 104, 80, 24);
+        place(TARGET, 421, 96, right - 421, 206);
         place(MODE_LABEL, 24, 144, 90, 24);
         place(MODE, 114, 136, 245, 150);
         place(PORT_LABEL, 377, 144, 55, 24);
