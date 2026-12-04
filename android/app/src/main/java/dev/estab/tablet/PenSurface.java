@@ -29,6 +29,7 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
     private float x;
     private float y;
     private float pressure;
+    private float fullPressure;
     private long lastMoveLog;
     private int lastPenDevice = Integer.MIN_VALUE;
 
@@ -178,6 +179,10 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
         leave(SystemClock.uptimeMillis());
     }
 
+    void setFullPressure(float maximum) {
+        fullPressure = PressureMapping.isCustomMaximum(maximum) ? maximum : 0;
+    }
+
     private void leave(long time) {
         if (inRange) {
             emit(x, y, 0, false, false, 0, time);
@@ -253,11 +258,10 @@ final class PenSurface extends View implements InputManager.InputDeviceListener 
         return device == null ? null : device.getMotionRange(MotionEvent.AXIS_PRESSURE, event.getSource());
     }
 
-    private static float normalizePressure(float value, InputDevice.MotionRange range) {
-        if (range != null && range.getRange() > 0) {
-            return (value - range.getMin()) / range.getRange();
-        }
-        return value;
+    private float normalizePressure(float value, InputDevice.MotionRange range) {
+        float minimum = range == null ? 0 : range.getMin();
+        float span = range == null ? 0 : range.getRange();
+        return PressureMapping.normalize(value, minimum, span, fullPressure);
     }
 
     private static int unit(float value) {

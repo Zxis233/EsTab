@@ -1,6 +1,7 @@
 package dev.estab.tablet;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.SharedPreferences;
@@ -44,6 +45,7 @@ public final class MainActivity extends Activity {
     private static final String USB_HOST = "127.0.0.1";
     private static final String LAST_WIFI_HOST = "wifi_host";
     private static final String WIFI_HOST_HISTORY = "wifi_host_history";
+    private static final String FULL_PRESSURE = "full_pressure";
     private static final int USB = 0;
     private static final int WIFI_CONNECT = 1;
     private static final int WIFI_WAIT = 2;
@@ -95,6 +97,7 @@ public final class MainActivity extends Activity {
         toolbar.addView(connect);
         showLog = button("显示日志", ignored -> toggleLog());
         toolbar.addView(showLog);
+        toolbar.addView(button("压感设置", ignored -> showPressureSettings()));
         root.addView(toolbar);
 
         pairingPin = edit("Windows 显示的 6 位配对 PIN", "",
@@ -142,6 +145,7 @@ public final class MainActivity extends Activity {
                 }
             }
         });
+        surface.setFullPressure(connections.getFloat(FULL_PRESSURE, 0));
         capture.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         buildLogPanel(capture);
         root.addView(capture, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -199,6 +203,53 @@ public final class MainActivity extends Activity {
             refreshLog();
         }
         surface.requestFocus();
+    }
+
+    private void showPressureSettings() {
+        float saved = connections.getFloat(FULL_PRESSURE, 0);
+        EditText maximum = edit("系统默认量程", PressureMapping.isCustomMaximum(saved)
+                ? Float.toString(saved) : "", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        maximum.setSelectAllOnFocus(true);
+        FrameLayout content = new FrameLayout(this);
+        content.setPadding(dp(24), 0, dp(24), 0);
+        content.addView(maximum, new FrameLayout.LayoutParams(-1, -2));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("满程压感")
+                .setMessage("填入要作为满程的日志 p 值，例如 0.70。")
+                .setView(content)
+                .setNeutralButton("恢复默认", (window, which) -> saveFullPressure(0))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", null)
+                .create();
+        dialog.setOnDismissListener(ignored -> surface.requestFocus());
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(ignored -> {
+            String text = maximum.getText().toString().trim();
+            float value;
+            try {
+                value = text.isEmpty() ? 0 : Float.parseFloat(text);
+            } catch (NumberFormatException error) {
+                value = Float.NaN;
+            }
+            if (!text.isEmpty() && !PressureMapping.isCustomMaximum(value)) {
+                maximum.setError("请输入大于 0 的压感值，例如 0.70");
+                return;
+            }
+            saveFullPressure(value);
+            dialog.dismiss();
+        });
+    }
+
+    private void saveFullPressure(float maximum) {
+        SharedPreferences.Editor editor = connections.edit();
+        if (maximum > 0) {
+            editor.putFloat(FULL_PRESSURE, maximum);
+        } else {
+            editor.remove(FULL_PRESSURE);
+        }
+        editor.apply();
+        surface.setFullPressure(maximum);
     }
 
     private boolean wifiMode() {
