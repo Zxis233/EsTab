@@ -2,6 +2,7 @@ mod adb;
 mod cli;
 mod demo;
 mod desktop;
+mod network;
 mod profile;
 mod receiver;
 mod storage;

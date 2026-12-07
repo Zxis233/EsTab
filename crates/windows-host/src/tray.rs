@@ -1,3 +1,4 @@
+mod addresses;
 mod icon;
 mod theme;
 mod widgets;
@@ -5,6 +6,7 @@ mod widgets;
 use crate::{
     adb,
     desktop::{self, Command, DesktopWorker, Mode, Notice, Settings},
+    network::LocalAddress,
     profile::{Button, Chord, Config, Profiles},
     receiver::{Event, WifiTarget},
     storage, windows,
@@ -13,6 +15,7 @@ use icon::{CALLBACK, Icon, MENU_EXIT, MENU_SHOW, MENU_TOGGLE};
 use std::{
     cell::RefCell,
     env, io,
+    net::SocketAddr,
     path::{Path, PathBuf},
     ptr::null_mut,
 };
@@ -27,14 +30,17 @@ use windows_sys::Win32::{
     UI::{
         Controls::{
             DRAWITEMSTRUCT, MEASUREITEMSTRUCT, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODT_COMBOBOX,
+            ODT_LISTBOX,
         },
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
+        Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE, VK_RETURN},
         WindowsAndMessaging::*,
     },
 };
 
 const CLASS: &str = "EsTabTraySettings";
 const SHOW_WINDOW: u32 = WM_APP + 11;
+const ADDRESS_FOCUS_CHANGED: u32 = WM_APP + 12;
 const TIMER: usize = 1;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
@@ -166,7 +172,12 @@ fn run_window() -> io::Result<()> {
             0 => break Ok(()),
             -1 => break Err(io::Error::last_os_error()),
             _ => unsafe {
-                if IsDialogMessageW(window, &msg) == 0 {
+                if msg.message == WM_KEYDOWN
+                    && matches!(msg.wParam as u16, VK_ESCAPE | VK_RETURN)
+                    && msg.hwnd == GetDlgItem(window, ADDRESS_LIST)
+                {
+                    SendMessageW(window, WM_COMMAND, LISTEN_ADDRESSES as usize, 0);
+                } else if IsDialogMessageW(window, &msg) == 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -220,11 +231,13 @@ struct App {
     config: Config,
     settings: Settings,
     devices: Vec<adb::Device>,
+    addresses: Vec<LocalAddress>,
+    listen_endpoints: Vec<SocketAddr>,
     monitors: Vec<windows::Monitor>,
     phase: Phase,
     pin: Option<String>,
-    show_pin: bool,
     discovering: bool,
+    discovering_addresses: bool,
     saving: bool,
     exiting: bool,
     dry_run: bool,
@@ -249,11 +262,13 @@ impl App {
             settings,
             dry_run,
             devices: Vec::new(),
+            addresses: Vec::new(),
+            listen_endpoints: Vec::new(),
             monitors: Vec::new(),
             phase: Phase::Stopped,
             pin: None,
-            show_pin: false,
             discovering: false,
+            discovering_addresses: false,
             saving: false,
             exiting: false,
         }
@@ -300,64 +315,78 @@ impl App {
     fn refresh(&mut self) {
         let stopped = self.phase == Phase::Stopped && !self.exiting;
         let usb = self.settings.mode == Mode::Usb;
+        let listen = self.settings.mode == Mode::Listen;
+        let can_copy = listen && self.phase != Phase::Stopping && !self.listen_endpoints.is_empty();
         self.ui.set(STATE, self.phase.label());
         self.ui.set(TOGGLE, self.toggle_label());
-        for control in [MODE, PORT, PEER, DEVICES] {
+        for control in [MODE, PORT, PEER, DEVICES, LISTEN_ADDRESSES] {
             self.ui.enabled(control, stopped);
         }
         self.ui
             .enabled(TOGGLE, self.phase.can_toggle() && !self.exiting);
         self.ui.enabled(TARGET, !self.exiting);
-        self.ui.enabled(DISCOVER, stopped && !self.discovering);
+        self.ui.enabled(
+            DISCOVER,
+            can_copy
+                || (stopped
+                    && if listen {
+                        !self.discovering_addresses
+                    } else {
+                        !self.discovering
+                    }),
+        );
         self.ui.set(
             DISCOVER,
-            if self.discovering {
+            if can_copy {
+                "复制 IP"
+            } else if listen {
+                if self.discovering_addresses {
+                    "正在刷新…"
+                } else {
+                    "刷新地址"
+                }
+            } else if self.discovering {
                 "正在查找…"
             } else {
                 "刷新设备"
             },
         );
-        self.ui.visible(PEER, !usb);
+        self.ui.visible(PEER, self.settings.mode == Mode::Tablet);
+        self.ui.visible(LISTEN_ADDRESSES, listen);
+        if listen {
+            self.ui.set(LISTEN_ADDRESSES, &self.address_caption());
+        }
         self.ui.visible(DEVICES, usb);
-        self.ui.visible(DISCOVER, usb);
+        self.ui.visible(DISCOVER, usb || listen);
         let wifi_running = !usb
             && matches!(
                 self.phase,
                 Phase::Waiting | Phase::Pairing | Phase::Connected
             );
-        self.ui.visible(SHOW_PIN, wifi_running);
-        self.ui.visible(NEW_PIN, wifi_running);
-        self.ui
-            .enabled(SHOW_PIN, self.pin.is_some() && !self.exiting);
+        for control in [PIN_LABEL, PIN, NEW_PIN] {
+            self.ui.visible(control, !usb);
+        }
         self.ui
             .enabled(NEW_PIN, self.phase == Phase::Waiting && !self.exiting);
         self.ui.set(
-            SHOW_PIN,
-            if self.show_pin {
-                "隐藏 PIN"
+            PIN,
+            if wifi_running {
+                self.pin.as_deref().unwrap_or_default()
             } else {
-                "显示 PIN"
+                ""
             },
         );
-        let pairing = if usb {
-            let selected = self.selected_device().is_some();
-            if self.dry_run {
-                "模拟测试已开启，接收数据时会显示状态。".to_owned()
-            } else if selected {
-                "启动时会为选中的平板设置 ADB 转发。".to_owned()
+        self.ui.visible(USB_HINT, usb);
+        if usb {
+            let hint = if self.dry_run {
+                "模拟测试已开启，接收数据时会显示状态。"
+            } else if self.selected_device().is_some() {
+                "启动时会为选中的平板设置 ADB 转发。"
             } else {
-                "选择已授权的平板设置转发，也可仅启动本机监听。".to_owned()
-            }
-        } else if wifi_running {
-            match (&self.pin, self.show_pin) {
-                (Some(pin), true) => format!("Wi-Fi 配对 PIN    {pin}"),
-                (Some(_), false) => "Wi-Fi 配对 PIN    ••••••".into(),
-                (None, _) => "已配对可直接连接，首次配对可生成新 PIN。".into(),
-            }
-        } else {
-            "启动后可以查看首次配对所需的 6 位 PIN。".into()
-        };
-        self.ui.set(PIN, &pairing);
+                "选择已授权的平板设置转发，也可仅启动本机监听。"
+            };
+            self.ui.set(USB_HINT, hint);
+        }
         for control in [ERASER, SWAP, DEFAULT, APP, KEY, ADD, REMOVE, SAVE] {
             self.ui.enabled(control, !self.saving && !self.exiting);
         }
@@ -367,24 +396,26 @@ impl App {
     fn show_mode(&mut self) {
         let (label, text) = match self.settings.mode {
             Mode::Usb => ("ADB 设备", ""),
-            Mode::Listen => ("电脑局域网 IP", self.settings.pc_ip.as_str()),
+            Mode::Listen => ("监听地址", ""),
             Mode::Tablet => ("平板局域网 IP", self.settings.tablet_ip.as_str()),
         };
         self.ui.set(PEER_LABEL, label);
         self.ui.set(PEER, text);
         self.refresh();
+        if self.settings.mode == Mode::Listen {
+            self.discover_addresses();
+        }
     }
 
-    fn remember_address(&mut self) {
-        match self.settings.mode {
-            Mode::Usb => {}
-            Mode::Listen => self.settings.pc_ip = self.ui.text(PEER).trim().to_owned(),
-            Mode::Tablet => self.settings.tablet_ip = self.ui.text(PEER).trim().to_owned(),
+    fn remember_tablet_address(&mut self) {
+        if self.settings.mode == Mode::Tablet {
+            self.settings.tablet_ip = self.ui.text(PEER).trim().to_owned();
         }
     }
 
     fn change_mode(&mut self) {
-        self.remember_address();
+        self.close_address_list(false);
+        self.remember_tablet_address();
         self.settings.mode = match self.ui.combo_index(MODE) {
             1 => Mode::Listen,
             2 => Mode::Tablet,
@@ -485,7 +516,8 @@ impl App {
             self.ui.set(DETAIL, "正在结束当前笔画并关闭连接。");
             self.worker.send(Command::Stop);
         } else {
-            self.remember_address();
+            self.close_address_list(false);
+            self.remember_tablet_address();
             let Some(port) = self
                 .ui
                 .text(PORT)
@@ -499,11 +531,6 @@ impl App {
                 return;
             };
             self.settings.port = port;
-            if let Err(error) = self.settings.wifi_target() {
-                self.ui.set(DETAIL, &error.to_string());
-                self.show();
-                return;
-            }
             let device = (self.settings.mode == Mode::Usb)
                 .then(|| self.selected_device().cloned())
                 .flatten();
@@ -619,6 +646,7 @@ impl App {
 
     fn exit(&mut self) {
         if !self.exiting {
+            self.close_address_list(false);
             self.exiting = true;
             self.phase = Phase::Stopping;
             self.ui.set(DETAIL, "正在退出并结束当前笔画。");
@@ -647,6 +675,7 @@ impl App {
                         Err(error) => self.ui.set(DETAIL, &error.to_string()),
                     }
                 }
+                Notice::Addresses(result) => self.addresses_discovered(result),
                 Notice::Started(result) => match result {
                     Ok(warning) => {
                         self.phase = Phase::Waiting;
@@ -656,6 +685,8 @@ impl App {
                     }
                     Err(error) => {
                         self.phase = Phase::Stopped;
+                        self.listen_endpoints.clear();
+                        self.pin = None;
                         self.ui.set(DETAIL, &format!("启动失败 · {error}"));
                     }
                 },
@@ -664,6 +695,9 @@ impl App {
                     self.ui
                         .set(FEEDBACK, &format!("目标屏幕未能保存 · {error}"));
                 }
+                Notice::ListenAddressesSaveFailed(error) => self
+                    .ui
+                    .set(FEEDBACK, &format!("监听地址未能保存 · {error}")),
                 Notice::Saved(result) => {
                     self.saving = false;
                     match result {
@@ -675,8 +709,8 @@ impl App {
                 }
                 Notice::Stopped(message) => {
                     self.phase = Phase::Stopped;
+                    self.listen_endpoints.clear();
                     self.pin = None;
-                    self.show_pin = false;
                     self.ui
                         .set(DETAIL, message.as_deref().unwrap_or("接收器已停止。"));
                 }
@@ -698,10 +732,10 @@ impl App {
             Event::Listening(address, _) => {
                 self.ui.set(DETAIL, &format!("等待连接 · 本机 {address}"));
             }
-            Event::WifiTarget(WifiTarget::Listen(address)) => self.ui.set(
-                DETAIL,
-                &format!("请在平板选择「Wi-Fi 连接电脑」并输入 {address}"),
-            ),
+            Event::WifiTarget(WifiTarget::Listen(addresses)) => {
+                self.listen_endpoints = addresses;
+                self.show_wifi_listeners();
+            }
             Event::WifiTarget(WifiTarget::Connect(address)) => self.ui.set(
                 DETAIL,
                 &format!("正在等待 {address} · 请在平板选择「Wi-Fi 等待电脑」"),
@@ -725,7 +759,11 @@ impl App {
             }
             Event::Disconnected => {
                 self.phase = Phase::Waiting;
-                self.ui.set(DETAIL, "平板已断开，等待重新连接。");
+                if self.listen_endpoints.is_empty() {
+                    self.ui.set(DETAIL, "平板已断开，等待重新连接。");
+                } else {
+                    self.show_wifi_listeners();
+                }
             }
             Event::Problem(transport, error) if self.phase != Phase::Connected => {
                 self.phase = Phase::Waiting;
@@ -745,9 +783,22 @@ impl App {
             self.refresh_monitors();
         } else if id == RULES && notification == LBN_SELCHANGE {
             self.select_rule();
+        } else if id == ADDRESS_LIST && notification == LBN_SELCHANGE {
+            self.address_check_changed();
+        } else if id == ADDRESS_LIST && notification == LBN_KILLFOCUS {
+            // The next control has received focus by the time this posted message runs.
+            unsafe { PostMessageW(self.window, ADDRESS_FOCUS_CHANGED, 0, 0) };
         } else if notification == BN_CLICKED {
             match id {
                 TOGGLE => self.toggle_receiver(),
+                LISTEN_ADDRESSES => self.toggle_address_list(),
+                DISCOVER if self.settings.mode == Mode::Listen => {
+                    if self.phase == Phase::Stopped {
+                        self.discover_addresses();
+                    } else if self.phase != Phase::Stopping {
+                        self.copy_wifi_address();
+                    }
+                }
                 DISCOVER => self.discover(),
                 ADD => self.edit_rule(),
                 REMOVE => self.remove_rule(),
@@ -757,12 +808,7 @@ impl App {
                     self.ui.combo_pick(ERASER, usize::from(current == 0));
                     self.save_profiles();
                 }
-                SHOW_PIN => {
-                    self.show_pin = !self.show_pin;
-                    self.refresh();
-                }
-                NEW_PIN => {
-                    self.show_pin = true;
+                NEW_PIN if self.phase == Phase::Waiting && self.settings.mode != Mode::Usb => {
                     self.worker.send(Command::RefreshPin);
                 }
                 _ => {}
@@ -821,7 +867,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_MEASUREITEM if l != 0 => {
             let item = unsafe { &mut *(l as *mut MEASUREITEMSTRUCT) };
-            if item.CtlType == ODT_COMBOBOX {
+            if matches!(item.CtlType, ODT_COMBOBOX | ODT_LISTBOX) {
                 let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
                 item.itemHeight = scaled(COMBO_ITEM_HEIGHT, dpi) as u32;
                 return 1;
@@ -829,8 +875,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_DRAWITEM if l != 0 => {
             let item = unsafe { &*(l as *const DRAWITEMSTRUCT) };
-            if item.CtlType == ODT_COMBOBOX {
-                theme::combo_item(item);
+            if matches!(item.CtlType, ODT_COMBOBOX | ODT_LISTBOX) {
+                theme::choice_item(item);
                 return 1;
             }
         }
@@ -839,7 +885,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             if notice.code == NM_CUSTOMDRAW
                 && matches!(
                     notice.idFrom as i32,
-                    TOGGLE | DISCOVER | SHOW_PIN | NEW_PIN | SWAP | ADD | REMOVE | SAVE
+                    TOGGLE | DISCOVER | NEW_PIN | SWAP | ADD | REMOVE | SAVE | LISTEN_ADDRESSES
                 )
             {
                 return theme::button(unsafe { &*(l as *const NMCUSTOMDRAW) });
@@ -870,8 +916,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_TIMER if w == TIMER => app.poll(),
             WM_DISPLAYCHANGE => app.refresh_monitors(),
+            WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize && app.address_list_open() => {
+                app.close_address_list(false);
+            }
+            WM_LBUTTONDOWN if app.address_list_open() => app.close_address_list(false),
+            ADDRESS_FOCUS_CHANGED => {
+                let focus = unsafe { GetFocus() };
+                if focus != app.ui.handle(ADDRESS_LIST) && focus != app.ui.handle(LISTEN_ADDRESSES)
+                {
+                    app.close_address_list(false);
+                }
+            }
             WM_COMMAND => app.command((w & 0xffff) as i32, ((w >> 16) & 0xffff) as u32),
             WM_CLOSE => {
+                app.close_address_list(false);
                 if app.icon.can_hide() {
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
                 } else {
@@ -891,6 +949,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{desktop::ListenAddresses, network::AddressKey};
     use estab_protocol::{Packet, Sample, Surface};
     use std::{
         io::Write,
@@ -964,6 +1023,22 @@ mod tests {
             true,
         );
         app.init(&path);
+        assert_aligned_layout(&app.ui);
+        let mut minimum = MINMAXINFO::default();
+        Widgets::min_track(window, &mut minimum);
+        unsafe {
+            SetWindowPos(
+                window,
+                null_mut(),
+                0,
+                0,
+                minimum.ptMinTrackSize.x,
+                minimum.ptMinTrackSize.y,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        app.ui.layout();
+        assert_aligned_layout(&app.ui);
         assert_eq!(app.ui.combo_index(ERASER), 1);
         app.ui.set(APP, "photoshop.exe");
         app.ui.set(KEY, "Ctrl+Alt+Z");
@@ -978,6 +1053,94 @@ mod tests {
         assert_eq!(updated.eraser_button, Button::Primary);
         assert_eq!(updated.shortcuts["photoshop.exe"], "Ctrl+Alt+Z");
         assert_eq!(updated.shortcuts["mspaint.exe"], "Ctrl+Z");
+        let rules = unsafe { GetDlgItem(window, RULES) };
+        let home = windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_HOME;
+        unsafe { SendMessageW(rules, WM_KEYDOWN, home as WPARAM, 0) };
+        CURRENT.with(|current| {
+            let current = current.borrow();
+            let ui = &current.as_ref().unwrap().ui;
+            assert_eq!(ui.text(APP), "mspaint.exe");
+            assert_eq!(ui.text(KEY), "Ctrl+Z");
+        });
+        assert_dark_rule_selection(rules);
+
+        let first = AddressKey {
+            interface: "Ethernet".into(),
+            ip: "192.0.2.2".parse().unwrap(),
+        };
+        let second = AddressKey {
+            interface: "WLAN".into(),
+            ip: "198.51.100.2".parse().unwrap(),
+        };
+        let addresses = vec![
+            LocalAddress {
+                name: "以太网".into(),
+                key: first.clone(),
+            },
+            LocalAddress {
+                name: "Wi-Fi".into(),
+                key: second.clone(),
+            },
+        ];
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            let app = current.as_mut().unwrap();
+            app.ui.combo_pick(MODE, 1);
+            app.change_mode();
+            app.addresses_discovered(Ok(addresses));
+        });
+        click(window, LISTEN_ADDRESSES);
+        let list = unsafe { GetDlgItem(window, ADDRESS_LIST) };
+        CURRENT.with(|current| current.borrow().as_ref().unwrap().ui.layout());
+        assert_eq!(unsafe { GetTopWindow(window) }, list);
+        let pin = unsafe { GetDlgItem(window, PIN) };
+        let style = unsafe { GetWindowLongW(pin, GWL_STYLE) } as u32;
+        assert_eq!(
+            style & (WS_CLIPSIBLINGS | ES_READONLY as u32),
+            WS_CLIPSIBLINGS | ES_READONLY as u32
+        );
+        for row in [2, 3] {
+            toggle_checkbox(list, row);
+        }
+        assert_listen_choice(ListenAddresses::Selected {
+            addresses: vec![first.clone(), second.clone()],
+        });
+        toggle_checkbox(list, 0);
+        assert_listen_choice(ListenAddresses::AllIpv4);
+        assert_eq!(unsafe { SendMessageW(list, LB_GETSELCOUNT, 0, 0) }, 1);
+        toggle_checkbox(list, 2);
+        assert_listen_choice(ListenAddresses::Selected {
+            addresses: vec![first.clone()],
+        });
+        toggle_checkbox(list, 1);
+        assert_listen_choice(ListenAddresses::Selected {
+            addresses: vec![first, second],
+        });
+        click(window, LISTEN_ADDRESSES);
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            let app = current.as_mut().unwrap();
+            assert!(!app.address_list_open());
+            assert!(app.ui.text(PIN).is_empty());
+            app.phase = Phase::Waiting;
+            app.handle_event(Event::Pin("001234".into()));
+            app.refresh();
+            assert_eq!(app.ui.text(PIN), "001234");
+            assert_edit_text_aligned(&app.ui, PIN_LABEL, PIN);
+            assert_edit_text_aligned(&app.ui, PORT_LABEL, PORT);
+            assert_double_click_copies_pin(pin);
+            app.handle_event(Event::PinUsed);
+            app.refresh();
+            assert!(app.ui.text(PIN).is_empty());
+            app.phase = Phase::Stopped;
+            app.ui.combo_pick(MODE, 2);
+            app.change_mode();
+            app.ui.set(PEER, "192.0.2.2");
+            assert_edit_text_aligned(&app.ui, PEER_LABEL, PEER);
+            assert_edit_text_aligned(&app.ui, PORT_LABEL, PORT);
+            app.ui.combo_pick(MODE, 0);
+            app.change_mode();
+        });
 
         click(window, TOGGLE);
         wait_for(window, STATE, "等待平板连接");
@@ -1026,6 +1189,221 @@ mod tests {
 
     fn click(window: HWND, control: i32) {
         unsafe { SendMessageW(window, WM_COMMAND, control as usize, 0) };
+    }
+
+    fn assert_dark_rule_selection(list: HWND) {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                CLR_INVALID, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+                GetDC, GetPixel, MapWindowPoints, ReleaseDC, SelectObject,
+            },
+        };
+
+        unsafe {
+            let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+            assert!(selected >= 0);
+            let mut client = RECT::default();
+            assert_ne!(GetClientRect(list, &mut client), 0);
+            let source = GetDC(list);
+            assert!(!source.is_null());
+            let dc = CreateCompatibleDC(source);
+            let bitmap = CreateCompatibleBitmap(source, client.right, client.bottom);
+            ReleaseDC(list, source);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let previous = SelectObject(dc, bitmap);
+            SendMessageW(
+                list,
+                WM_PRINTCLIENT,
+                dc as WPARAM,
+                (PRF_CLIENT | PRF_ERASEBKGND) as LPARAM,
+            );
+            let row_bounds = |index| {
+                let mut row = RECT::default();
+                assert_ne!(
+                    SendMessageW(list, LB_GETITEMRECT, index, (&raw mut row) as LPARAM),
+                    LB_ERR as isize
+                );
+                row
+            };
+            let background = |row: RECT| GetPixel(dc, row.right - 8, (row.top + row.bottom) / 2);
+            let row = row_bounds(selected as usize);
+            let selection = background(row);
+            let other = background(row_bounds(usize::from(selected == 0)));
+            let mut key = POINT::default();
+            MapWindowPoints(GetDlgItem(GetParent(list), KEY_COLUMN), list, &mut key, 1);
+            let bright_text = |left, right| {
+                (left..right).any(|x| {
+                    (row.top + 1..row.bottom - 1).any(|y| {
+                        let color = GetPixel(dc, x, y);
+                        color != CLR_INVALID && color & 0x00c0_c0c0 == 0x00c0_c0c0
+                    })
+                })
+            };
+            let both_columns_visible =
+                bright_text(row.left + 1, key.x) && bright_text(key.x, row.right - 1);
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            assert_ne!(selection, other, "the selected row must be distinguishable");
+            assert_eq!(
+                selection & 0x0080_8080,
+                0,
+                "the selection background must be dark"
+            );
+            assert!(
+                both_columns_visible,
+                "both selected columns must show light text"
+            );
+        }
+    }
+
+    fn assert_aligned_layout(ui: &Widgets) {
+        let bounds = |id| {
+            let mut bounds = RECT::default();
+            assert_ne!(unsafe { GetWindowRect(ui.handle(id), &mut bounds) }, 0);
+            bounds
+        };
+        let action = bounds(TOGGLE);
+        for id in [DISCOVER, NEW_PIN, SWAP, ADD, REMOVE, SAVE] {
+            let actual = bounds(id);
+            assert_eq!(
+                actual.right - actual.left,
+                action.right - action.left,
+                "button {id}"
+            );
+            assert_eq!(
+                actual.bottom - actual.top,
+                action.bottom - action.top,
+                "button {id}"
+            );
+            if id != ADD {
+                assert_eq!(
+                    (actual.left, actual.right),
+                    (action.left, action.right),
+                    "button {id}"
+                );
+            }
+        }
+        for ids in [
+            &[MODE_LABEL, MODE, PORT_LABEL, PORT, TOGGLE][..],
+            &[PEER_LABEL, PEER, DEVICES, LISTEN_ADDRESSES, DISCOVER][..],
+            &[PIN_LABEL, PIN, NEW_PIN][..],
+            &[TARGET_LABEL, TARGET][..],
+            &[ERASER_LABEL, ERASER, DEFAULT_LABEL, DEFAULT, SWAP][..],
+            &[APP, KEY, ADD, REMOVE][..],
+        ] {
+            let first = bounds(ids[0]);
+            for &id in &ids[1..] {
+                let actual = bounds(id);
+                assert_eq!(
+                    (actual.top, actual.bottom),
+                    (first.top, first.bottom),
+                    "row member {id}"
+                );
+            }
+        }
+        let address = bounds(LISTEN_ADDRESSES);
+        for id in [PEER, PIN, TARGET] {
+            let actual = bounds(id);
+            assert_eq!((actual.left, actual.right), (address.left, address.right));
+        }
+        let first_label = bounds(PEER_LABEL);
+        assert_eq!(bounds(PIN_LABEL).left, first_label.left);
+        assert_eq!(bounds(APP_COLUMN).left, bounds(APP).left);
+        assert_eq!(bounds(KEY_COLUMN).left, bounds(KEY).left);
+        assert!(bounds(TARGET).bottom < bounds(PROFILES).top);
+        assert!(bounds(RULES).bottom < bounds(APP_LABEL).top);
+        assert!(bounds(FILE).top > bounds(APP).bottom);
+    }
+
+    fn assert_edit_text_aligned(ui: &Widgets, label: i32, edit: i32) {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                ClientToScreen, GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
+            },
+            UI::Controls::EM_POSFROMCHAR,
+        };
+
+        let mut bounds = RECT::default();
+        let mut label_origin = POINT::default();
+        let mut edit_origin = POINT::default();
+        let mut metrics = TEXTMETRICW::default();
+        unsafe {
+            let hwnd = ui.handle(label);
+            assert_ne!(GetClientRect(hwnd, &mut bounds), 0);
+            assert_ne!(ClientToScreen(hwnd, &mut label_origin), 0);
+            assert_ne!(ClientToScreen(ui.handle(edit), &mut edit_origin), 0);
+            let dc = GetDC(hwnd);
+            assert!(!dc.is_null());
+            let previous = SelectObject(dc, ui.message(label, WM_GETFONT, 0, 0) as _);
+            let measured = GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, previous);
+            ReleaseDC(hwnd, dc);
+            assert_ne!(measured, 0);
+        }
+        let first_character = ui.message(edit, EM_POSFROMCHAR, 0, 0);
+        assert_ne!(first_character, -1);
+        let edit_top = edit_origin.y + ((first_character >> 16) as i16) as i32;
+        let label_top = label_origin.y + (bounds.bottom - metrics.tmHeight) / 2;
+        assert_eq!(
+            edit_top, label_top,
+            "edit {edit} text must align with label {label}"
+        );
+    }
+
+    fn assert_double_click_copies_pin(field: HWND) {
+        use std::cell::Cell;
+        use windows_sys::Win32::UI::{
+            Controls::EM_GETSEL,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        };
+
+        // Observe the native copy request without changing the user's clipboard.
+        unsafe extern "system" fn intercept(
+            hwnd: HWND,
+            message: u32,
+            w: WPARAM,
+            l: LPARAM,
+            _id: usize,
+            data: usize,
+        ) -> LRESULT {
+            if message == WM_COPY {
+                let selection = unsafe { SendMessageW(hwnd, EM_GETSEL, 0, 0) };
+                unsafe { &*(data as *const Cell<isize>) }.set(selection);
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, message, w, l) }
+        }
+        let copied = Cell::new(-1isize);
+        unsafe {
+            assert_ne!(
+                SetWindowSubclass(field, Some(intercept), 1, &copied as *const _ as usize),
+                0
+            );
+            SendMessageW(field, WM_LBUTTONDBLCLK, 0, 0);
+            RemoveWindowSubclass(field, Some(intercept), 1);
+        }
+        assert_eq!(copied.get(), 6 << 16);
+    }
+
+    fn toggle_checkbox(list: HWND, row: usize) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+        unsafe {
+            SendMessageW(list, LB_SETCARETINDEX, row, 0);
+            SendMessageW(list, WM_KEYDOWN, VK_SPACE as WPARAM, 0);
+        }
+    }
+
+    fn assert_listen_choice(expected: ListenAddresses) {
+        CURRENT.with(|current| {
+            let current = current.borrow();
+            assert_eq!(
+                current.as_ref().unwrap().settings.listen_addresses.as_ref(),
+                Some(&expected)
+            );
+        });
     }
 
     fn wait_for(window: HWND, control: i32, text: &str) {

@@ -1,10 +1,22 @@
 use super::theme;
-use std::{io, ptr::null_mut};
+use std::{
+    io,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{CreateFontW, DeleteObject, HFONT},
-    System::SystemServices::{SS_ENDELLIPSIS, SS_RIGHT},
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{
+        CreateFontW, DeleteObject, GetDC, GetTextMetricsW, HFONT, InvalidateRect, RDW_FRAME,
+        RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, TEXTMETRICW,
+    },
+    System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_RIGHT},
+    UI::{
+        Controls::{EM_SETMARGINS, EM_SETSEL},
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        Input::KeyboardAndMouse::SetFocus,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
 };
 
 pub(super) const TITLE: i32 = 101;
@@ -21,7 +33,7 @@ pub(super) const PEER: i32 = 111;
 pub(super) const DEVICES: i32 = 112;
 pub(super) const DISCOVER: i32 = 113;
 pub(super) const PIN: i32 = 114;
-pub(super) const SHOW_PIN: i32 = 115;
+pub(super) const PIN_LABEL: i32 = 115;
 pub(super) const NEW_PIN: i32 = 116;
 pub(super) const PROFILES: i32 = 117;
 pub(super) const ERASER_LABEL: i32 = 118;
@@ -43,9 +55,14 @@ pub(super) const FEEDBACK: i32 = 133;
 pub(super) const SAVE: i32 = 134;
 pub(super) const TARGET_LABEL: i32 = 135;
 pub(super) const TARGET: i32 = 136;
+pub(super) const LISTEN_ADDRESSES: i32 = 137;
+pub(super) const ADDRESS_LIST: i32 = 138;
+pub(super) const USB_HINT: i32 = 139;
 
 const MIN_CLIENT_WIDTH: i32 = 735;
 const MIN_CLIENT_HEIGHT: i32 = 650;
+const ROW_HEIGHT: i32 = 32;
+const EDIT_MARGIN: i32 = 6;
 pub(super) const COMBO_ITEM_HEIGHT: i32 = 24;
 
 pub(super) struct Widgets {
@@ -66,22 +83,21 @@ impl Widgets {
             | WS_TABSTOP;
         let edits = ES_AUTOHSCROLL as u32 | WS_TABSTOP;
         let button = WS_TABSTOP;
+        let label = SS_CENTERIMAGE;
         let specs = [
-            (TITLE, "STATIC", "EsTab", 0, 0),
-            (STATE, "STATIC", "已停止", SS_RIGHT, 0),
+            (TITLE, "STATIC", "EsTab", label, 0),
+            (STATE, "STATIC", "已停止", label | SS_RIGHT, 0),
             (
                 DETAIL,
                 "STATIC",
                 "选择连接方式，然后启动接收器。",
-                SS_ENDELLIPSIS,
+                label | SS_ENDELLIPSIS,
                 0,
             ),
-            (CONNECTION, "STATIC", "连接", 0, 0),
-            (TARGET_LABEL, "STATIC", "目标屏幕", 0, 0),
-            (TARGET, "COMBOBOX", "", combos, 0),
-            (MODE_LABEL, "STATIC", "连接方式", 0, 0),
+            (CONNECTION, "STATIC", "连接", label, 0),
+            (MODE_LABEL, "STATIC", "连接方式", label, 0),
             (MODE, "COMBOBOX", "", combos, 0),
-            (PORT_LABEL, "STATIC", "端口", 0, 0),
+            (PORT_LABEL, "STATIC", "端口", label, 0),
             (PORT, "EDIT", "", edits | ES_NUMBER as u32, WS_EX_CLIENTEDGE),
             (
                 TOGGLE,
@@ -90,39 +106,63 @@ impl Widgets {
                 button | BS_DEFPUSHBUTTON as u32,
                 0,
             ),
-            (PEER_LABEL, "STATIC", "ADB 设备", 0, 0),
+            (PEER_LABEL, "STATIC", "ADB 设备", label, 0),
             (PEER, "EDIT", "", edits, WS_EX_CLIENTEDGE),
-            (DEVICES, "COMBOBOX", "", combos, 0),
-            (DISCOVER, "BUTTON", "刷新设备", button, 0),
-            (PIN, "STATIC", "", SS_ENDELLIPSIS, 0),
-            (SHOW_PIN, "BUTTON", "显示 PIN", button, 0),
-            (NEW_PIN, "BUTTON", "生成新 PIN", button, 0),
-            (PROFILES, "STATIC", "侧键设置", 0, 0),
-            (ERASER_LABEL, "STATIC", "橡皮键", 0, 0),
-            (ERASER, "COMBOBOX", "", combos, 0),
-            (SWAP, "BUTTON", "互换侧键", button, 0),
-            (DEFAULT_LABEL, "STATIC", "默认快捷键", 0, 0),
-            (DEFAULT, "EDIT", "", edits, WS_EX_CLIENTEDGE),
-            (APP_COLUMN, "STATIC", "应用程序", 0, 0),
-            (KEY_COLUMN, "STATIC", "快捷键", 0, 0),
+            (LISTEN_ADDRESSES, "BUTTON", "选择监听地址", button, 0),
             (
-                RULES,
+                ADDRESS_LIST,
                 "LISTBOX",
                 "",
-                (LBS_NOTIFY | LBS_USETABSTOPS | LBS_NOINTEGRALHEIGHT) as u32
+                (LBS_NOTIFY
+                    | LBS_MULTIPLESEL
+                    | LBS_OWNERDRAWFIXED
+                    | LBS_HASSTRINGS
+                    | LBS_NOINTEGRALHEIGHT) as u32
                     | WS_BORDER
                     | WS_TABSTOP
                     | WS_VSCROLL,
                 0,
             ),
-            (APP_LABEL, "STATIC", "应用 .exe", 0, 0),
+            (DEVICES, "COMBOBOX", "", combos, 0),
+            (DISCOVER, "BUTTON", "刷新设备", button, 0),
+            (PIN_LABEL, "STATIC", "配对密码", label, 0),
+            (
+                PIN,
+                "EDIT",
+                "",
+                edits | ES_READONLY as u32,
+                WS_EX_CLIENTEDGE,
+            ),
+            (NEW_PIN, "BUTTON", "生成新 PIN", button, 0),
+            (USB_HINT, "STATIC", "", label | SS_ENDELLIPSIS, 0),
+            (TARGET_LABEL, "STATIC", "目标屏幕", label, 0),
+            (TARGET, "COMBOBOX", "", combos, 0),
+            (PROFILES, "STATIC", "侧键设置", label, 0),
+            (ERASER_LABEL, "STATIC", "橡皮键", label, 0),
+            (ERASER, "COMBOBOX", "", combos, 0),
+            (DEFAULT_LABEL, "STATIC", "默认快捷键", label, 0),
+            (DEFAULT, "EDIT", "", edits, WS_EX_CLIENTEDGE),
+            (SWAP, "BUTTON", "互换侧键", button, 0),
+            (APP_COLUMN, "STATIC", "应用程序", label, 0),
+            (KEY_COLUMN, "STATIC", "快捷键", label, 0),
+            (
+                RULES,
+                "LISTBOX",
+                "",
+                (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | WS_VSCROLL,
+                0,
+            ),
+            (APP_LABEL, "STATIC", "应用 .exe", label, 0),
             (APP, "EDIT", "", edits, WS_EX_CLIENTEDGE),
-            (KEY_LABEL, "STATIC", "快捷键", 0, 0),
+            (KEY_LABEL, "STATIC", "快捷键", label, 0),
             (KEY, "EDIT", "", edits, WS_EX_CLIENTEDGE),
             (ADD, "BUTTON", "添加或更新", button, 0),
             (REMOVE, "BUTTON", "移除", button, 0),
-            (FILE, "STATIC", "", SS_ENDELLIPSIS, 0),
-            (FEEDBACK, "STATIC", "", SS_ENDELLIPSIS, 0),
+            (FILE, "STATIC", "", label | SS_ENDELLIPSIS, 0),
+            (FEEDBACK, "STATIC", "", label | SS_ENDELLIPSIS, 0),
             (SAVE, "BUTTON", "保存侧键设置", button, 0),
         ];
         for (id, kind, label, style, ex_style) in specs {
@@ -131,7 +171,10 @@ impl Widgets {
                     ex_style,
                     wide(kind).as_ptr(),
                     wide(label).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | style,
+                    WS_CHILD
+                        | WS_CLIPSIBLINGS
+                        | if id == ADDRESS_LIST { 0 } else { WS_VISIBLE }
+                        | style,
                     0,
                     0,
                     1,
@@ -145,7 +188,12 @@ impl Widgets {
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            theme::control(handle, kind);
+            if kind == "EDIT"
+                && unsafe { SetWindowSubclass(handle, Some(edit_field), id as usize, 0) } == 0
+            {
+                return Err(io::Error::other("无法初始化输入框"));
+            }
+            theme::control(handle, id, kind);
             widgets.controls.push((id, handle));
         }
         widgets.refresh_fonts();
@@ -170,7 +218,7 @@ impl Widgets {
             .unwrap_or(null_mut())
     }
 
-    fn message(&self, id: i32, message: u32, w: WPARAM, l: LPARAM) -> isize {
+    pub(super) fn message(&self, id: i32, message: u32, w: WPARAM, l: LPARAM) -> isize {
         unsafe { SendMessageW(self.handle(id), message, w, l) }
     }
 
@@ -185,7 +233,13 @@ impl Widgets {
     }
 
     pub(super) fn visible(&self, id: i32, shown: bool) {
-        unsafe { ShowWindow(self.handle(id), if shown { SW_SHOW } else { SW_HIDE }) };
+        if self.is_shown(id) != shown {
+            unsafe { ShowWindow(self.handle(id), if shown { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    pub(super) fn is_shown(&self, id: i32) -> bool {
+        unsafe { GetWindowLongW(self.handle(id), GWL_STYLE) as u32 & WS_VISIBLE != 0 }
     }
 
     pub(super) fn enabled(&self, id: i32, enabled: bool) {
@@ -266,6 +320,42 @@ impl Widgets {
                     let height = scaled(COMBO_ITEM_HEIGHT, dpi) as LPARAM;
                     SendMessageW(*hwnd, CB_SETITEMHEIGHT, 0, height);
                     SendMessageW(*hwnd, CB_SETITEMHEIGHT, usize::MAX, height);
+                    let mut frame = RECT::default();
+                    if GetWindowRect(*hwnd, &mut frame) != 0 {
+                        // The combo's selection field height excludes its native frame.
+                        let adjustment = scaled(ROW_HEIGHT, dpi) - (frame.bottom - frame.top);
+                        SendMessageW(
+                            *hwnd,
+                            CB_SETITEMHEIGHT,
+                            usize::MAX,
+                            height + adjustment as LPARAM,
+                        );
+                    }
+                } else if matches!(*id, ADDRESS_LIST | RULES) {
+                    let default_height = scaled(COMBO_ITEM_HEIGHT, dpi);
+                    let height = if *id == RULES {
+                        text_line_height(*hwnd).unwrap_or(default_height)
+                    } else {
+                        default_height
+                    };
+                    SendMessageW(*hwnd, LB_SETITEMHEIGHT, 0, height as LPARAM);
+                } else if matches!(*id, PORT | PEER | PIN | DEFAULT | APP | KEY) {
+                    let margin = scaled(EDIT_MARGIN, dpi) as LPARAM;
+                    SendMessageW(
+                        *hwnd,
+                        EM_SETMARGINS,
+                        (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
+                        margin | margin << 16,
+                    );
+                    SetWindowPos(
+                        *hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                 }
             }
         }
@@ -277,70 +367,240 @@ impl Widgets {
     }
 
     pub(super) fn layout(&self) {
-        let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+        let mut bounds = RECT::default();
         unsafe { GetClientRect(self.window, &mut bounds) };
         let dpi = unsafe { GetDpiForWindow(self.window) }.max(96);
         let width = (bounds.right * 96 / dpi as i32).max(MIN_CLIENT_WIDTH);
         let height = (bounds.bottom * 96 / dpi as i32).max(MIN_CLIENT_HEIGHT);
-        let right = width - 24;
-        let rail = right - 127;
-        let column = 306;
-        let rule_edit = height - 139;
+        let inset = 24;
+        let gap = 12;
+        let label_width = 96;
+        let field = inset + label_width + gap;
+        let right = width - inset;
+        let action_width = 132;
+        let action = right - action_width;
+        let field_end = action - gap;
+        let field_width = field_end - field;
         let place = |id, x, y, w, h| unsafe {
-            MoveWindow(
+            SetWindowPos(
                 self.handle(id),
+                null_mut(),
                 scaled(x, dpi),
                 scaled(y, dpi),
                 scaled(w, dpi),
                 scaled(h, dpi),
-                1,
-            )
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         };
-        place(TITLE, 24, 13, 260, 41);
-        place(STATE, right - 290, 21, 290, 31);
-        place(DETAIL, 24, 62, right - 24, 25);
-        place(CONNECTION, 24, 101, 240, 27);
-        place(TARGET_LABEL, 338, 104, 80, 24);
-        place(TARGET, 421, 96, right - 421, 206);
-        place(MODE_LABEL, 24, 144, 90, 24);
-        place(MODE, 114, 136, 245, 150);
-        place(PORT_LABEL, 377, 144, 55, 24);
-        place(PORT, 433, 136, 75, 31);
-        place(TOGGLE, rail, 134, 127, 34);
-        place(PEER_LABEL, 24, 188, 90, 24);
-        place(PEER, 114, 180, rail - 126, 31);
-        place(DEVICES, 114, 179, rail - 126, 175);
-        place(DISCOVER, rail, 179, 127, 33);
-        place(PIN, 24, 227, right - 241, 26);
-        place(SHOW_PIN, right - 221, 221, 103, 33);
-        place(NEW_PIN, right - 109, 221, 109, 33);
-        place(PROFILES, 24, 276, 420, 29);
-        place(ERASER_LABEL, 24, 323, 75, 24);
-        place(ERASER, 104, 315, 190, 150);
-        place(SWAP, 304, 314, 102, 34);
-        place(DEFAULT_LABEL, 429, 323, 95, 24);
-        place(DEFAULT, 533, 315, right - 533, 31);
-        place(APP_COLUMN, 30, 365, 260, 22);
-        place(KEY_COLUMN, column, 365, 190, 22);
-        place(RULES, 24, 388, right - 24, rule_edit - 403);
-        place(APP_LABEL, 24, rule_edit - 4, 180, 21);
-        place(KEY_LABEL, column, rule_edit - 4, 151, 21);
-        place(APP, 24, rule_edit + 21, column - 38, 31);
-        place(KEY, column, rule_edit + 21, 153, 31);
-        place(ADD, right - 207, rule_edit + 20, 113, 33);
-        place(REMOVE, right - 83, rule_edit + 20, 83, 33);
-        place(FILE, 24, height - 68, right - 164, 21);
-        place(FEEDBACK, 24, height - 40, right - 170, 27);
-        place(SAVE, right - 146, height - 51, 146, 36);
-        // List-box tab units depend on its font's average character width.
-        let tabs = [134i32];
-        self.message(RULES, LB_SETTABSTOPS, tabs.len(), tabs.as_ptr() as LPARAM);
+        place(TITLE, inset, 16, 260, 38);
+        place(STATE, right - 260, 16, 260, 38);
+        place(DETAIL, inset, 60, right - inset, 26);
+        place(CONNECTION, inset, 96, 240, 26);
+
+        let mode_row = 128;
+        let address_row = mode_row + ROW_HEIGHT + 10;
+        let pin_row = address_row + ROW_HEIGHT + 10;
+        let target_row = pin_row + ROW_HEIGHT + 10;
+        for (label, row) in [
+            (MODE_LABEL, mode_row),
+            (PEER_LABEL, address_row),
+            (PIN_LABEL, pin_row),
+            (TARGET_LABEL, target_row),
+        ] {
+            place(label, inset, row, label_width, ROW_HEIGHT);
+        }
+        let port_width = 80;
+        let port = field_end - port_width;
+        let port_label = port - 42;
+        place(MODE, field, mode_row, port_label - gap - field, 150);
+        place(PORT_LABEL, port_label, mode_row, 36, ROW_HEIGHT);
+        place(PORT, port, mode_row, port_width, ROW_HEIGHT);
+        place(PEER, field, address_row, field_width, ROW_HEIGHT);
+        place(
+            LISTEN_ADDRESSES,
+            field,
+            address_row,
+            field_width,
+            ROW_HEIGHT,
+        );
+        place(DEVICES, field, address_row, field_width, 175);
+        place(PIN, field, pin_row, field_width, ROW_HEIGHT);
+        place(USB_HINT, field, pin_row, field_width, ROW_HEIGHT);
+        place(TARGET, field, target_row, field_width, 206);
+        for (button, row) in [
+            (TOGGLE, mode_row),
+            (DISCOVER, address_row),
+            (NEW_PIN, pin_row),
+        ] {
+            place(button, action, row, action_width, ROW_HEIGHT);
+        }
+
+        place(PROFILES, inset, 308, 260, 26);
+        let settings_row = 344;
+        let eraser_width = 184;
+        let default_label = field + eraser_width + gap;
+        let default_field = default_label + label_width;
+        place(ERASER_LABEL, inset, settings_row, label_width, ROW_HEIGHT);
+        place(ERASER, field, settings_row, eraser_width, 150);
+        place(
+            DEFAULT_LABEL,
+            default_label,
+            settings_row,
+            label_width,
+            ROW_HEIGHT,
+        );
+        place(
+            DEFAULT,
+            default_field,
+            settings_row,
+            field_end - default_field,
+            ROW_HEIGHT,
+        );
+        place(SWAP, action, settings_row, action_width, ROW_HEIGHT);
+
+        let save_row = height - inset - ROW_HEIGHT;
+        let file_row = save_row - 20;
+        let edit_row = file_row - gap - ROW_HEIGHT;
+        let edit_labels = edit_row - 22;
+        let add_x = action - gap - action_width;
+        let edit_end = add_x - gap;
+        let app_width = (edit_end - inset - gap) * 3 / 5;
+        let key_column = inset + app_width + gap;
+        let list_top = 414;
+        place(APP_COLUMN, inset, 390, app_width, 22);
+        place(KEY_COLUMN, key_column, 390, edit_end - key_column, 22);
+        place(
+            RULES,
+            inset,
+            list_top,
+            right - inset,
+            edit_labels - gap - list_top,
+        );
+        place(APP_LABEL, inset, edit_labels, app_width, 22);
+        place(
+            KEY_LABEL,
+            key_column,
+            edit_labels,
+            edit_end - key_column,
+            22,
+        );
+        place(APP, inset, edit_row, app_width, ROW_HEIGHT);
+        place(KEY, key_column, edit_row, edit_end - key_column, ROW_HEIGHT);
+        place(ADD, add_x, edit_row, action_width, ROW_HEIGHT);
+        place(REMOVE, action, edit_row, action_width, ROW_HEIGHT);
+        place(FILE, inset, file_row, right - inset, 20);
+        place(FEEDBACK, inset, save_row, field_end - inset, ROW_HEIGHT);
+        place(SAVE, action, save_row, action_width, ROW_HEIGHT);
+        unsafe { InvalidateRect(self.handle(RULES), null(), 0) };
+
+        let rows = self.message(ADDRESS_LIST, LB_GETCOUNT, 0, 0).clamp(1, 6) as i32;
+        let flags = if self.is_shown(ADDRESS_LIST) {
+            0
+        } else {
+            SWP_NOZORDER
+        };
+        unsafe {
+            SetWindowPos(
+                self.handle(ADDRESS_LIST),
+                HWND_TOP,
+                scaled(field, dpi),
+                scaled(address_row, dpi) + scaled(ROW_HEIGHT, dpi),
+                scaled(field_width, dpi),
+                rows * scaled(COMBO_ITEM_HEIGHT, dpi) + scaled(2, dpi),
+                SWP_NOACTIVATE | flags,
+            );
+        }
     }
 
     pub(super) fn min_track(window: HWND, info: &mut MINMAXINFO) {
         let dpi = unsafe { GetDpiForWindow(window) }.max(96);
-        info.ptMinTrackSize.x = scaled(MIN_CLIENT_WIDTH + 24, dpi);
-        info.ptMinTrackSize.y = scaled(MIN_CLIENT_HEIGHT + 60, dpi);
+        let mut bounds = RECT {
+            right: scaled(MIN_CLIENT_WIDTH, dpi),
+            bottom: scaled(MIN_CLIENT_HEIGHT, dpi),
+            ..RECT::default()
+        };
+        unsafe {
+            AdjustWindowRectExForDpi(
+                &mut bounds,
+                GetWindowLongW(window, GWL_STYLE) as u32,
+                0,
+                GetWindowLongW(window, GWL_EXSTYLE) as u32,
+                dpi,
+            );
+        }
+        info.ptMinTrackSize.x = bounds.right - bounds.left;
+        info.ptMinTrackSize.y = bounds.bottom - bounds.top;
+    }
+}
+
+unsafe extern "system" fn edit_field(
+    field: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    match message {
+        WM_NCCALCSIZE if l != 0 => {
+            let result = unsafe { DefSubclassProc(field, message, w, l) };
+            if let Some(height) = text_line_height(field) {
+                // Both forms of WM_NCCALCSIZE start with the new client rectangle.
+                let client = unsafe { &mut *(l as *mut RECT) };
+                let padding = client.bottom - client.top - height;
+                if padding > 0 {
+                    client.top += padding / 2;
+                    client.bottom -= padding - padding / 2;
+                    return 0;
+                }
+            }
+            return result;
+        }
+        WM_NCPAINT if theme::edit_frame(field) => return 0,
+        // The padding is part of the input field's hit area.
+        WM_NCHITTEST => return HTCLIENT as LRESULT,
+        WM_LBUTTONDBLCLK if id == PIN as usize => {
+            let text = control_text(field);
+            if text.len() == 6
+                && text
+                    .iter()
+                    .all(|unit| (u16::from(b'0')..=u16::from(b'9')).contains(unit))
+            {
+                unsafe {
+                    SetFocus(field);
+                    SendMessageW(field, EM_SETSEL, 0, -1);
+                    SendMessageW(field, WM_COPY, 0, 0);
+                }
+                return 0;
+            }
+        }
+        WM_NCDESTROY => {
+            unsafe { RemoveWindowSubclass(field, Some(edit_field), id) };
+        }
+        _ => {}
+    }
+    let result = unsafe { DefSubclassProc(field, message, w, l) };
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {
+        unsafe { RedrawWindow(field, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME) };
+    }
+    result
+}
+
+fn text_line_height(control: HWND) -> Option<i32> {
+    let mut metrics = TEXTMETRICW::default();
+    unsafe {
+        let dc = GetDC(control);
+        if dc.is_null() {
+            return None;
+        }
+        let font = SendMessageW(control, WM_GETFONT, 0, 0);
+        let previous = SelectObject(dc, font as _);
+        let measured = GetTextMetricsW(dc, &mut metrics) != 0;
+        if !previous.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(control, dc);
+        measured.then_some(metrics.tmHeight)
     }
 }
 

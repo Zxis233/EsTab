@@ -81,7 +81,7 @@ pub fn run() -> io::Result<()> {
                     ));
                 }
                 wifi_target = if arg == "--wifi" {
-                    Some(WifiTarget::Listen(endpoint))
+                    Some(WifiTarget::Listen(vec![endpoint]))
                 } else {
                     if endpoint.port() == 0 {
                         return Err(argument("平板端口应为 1–65535"));
@@ -97,8 +97,13 @@ pub fn run() -> io::Result<()> {
             windows::init_dpi()?;
         }
         let profiles = Arc::new(ProfileStore::new(Profiles::load(profiles.as_deref())?));
-        let (_service, events) =
-            Service::start(address, wifi_target, dry_run, profiles, Default::default())?;
+        let (_service, events) = Service::start(
+            Some(address),
+            wifi_target,
+            dry_run,
+            profiles,
+            Default::default(),
+        )?;
         for event in events {
             event.print();
         }

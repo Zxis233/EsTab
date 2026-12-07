@@ -20,9 +20,9 @@ pub(crate) const LOCAL: &str = "127.0.0.1:27183";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) type TargetMonitor = Arc<Mutex<Option<String>>>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum WifiTarget {
-    Listen(SocketAddr),
+    Listen(Vec<SocketAddr>),
     Connect(SocketAddr),
 }
 
@@ -67,7 +67,11 @@ impl Event {
             Self::Listening(address, dry) => {
                 println!("监听 {address}{}", if dry { "（只记录事件）" } else { "" });
             }
-            Self::WifiTarget(WifiTarget::Listen(address)) => println!("Wi-Fi 地址 {address}"),
+            Self::WifiTarget(WifiTarget::Listen(addresses)) => {
+                for address in addresses {
+                    println!("Wi-Fi 地址 {address}");
+                }
+            }
             Self::WifiTarget(WifiTarget::Connect(address)) => {
                 println!("Wi-Fi 将连接平板 {address}")
             }
@@ -156,7 +160,7 @@ impl Drop for SocketLease<'_> {
 }
 
 enum WifiEndpoint {
-    Listener(TcpListener),
+    Listeners(Vec<TcpListener>),
     Tablet(SocketAddr),
 }
 
@@ -167,26 +171,31 @@ pub(crate) struct Service {
 
 impl Service {
     pub(crate) fn start(
-        usb_address: SocketAddr,
+        usb_address: Option<SocketAddr>,
         wifi_target: Option<WifiTarget>,
         dry_run: bool,
         profiles: Arc<ProfileStore>,
         target_monitor: TargetMonitor,
     ) -> io::Result<(Self, mpsc::Receiver<Event>)> {
-        let usb = TcpListener::bind(usb_address).map_err(|error| {
-            io::Error::other(format!("USB 地址 {usb_address} 无法监听: {error}"))
-        })?;
-        usb.set_nonblocking(true)?;
+        let usb = usb_address
+            .map(|address| bind_listener(address, Transport::Usb))
+            .transpose()?;
         let wifi = wifi_target
             .map(|target| {
                 let (endpoint, actual_target) = match target {
-                    WifiTarget::Listen(address) => {
-                        let listener = TcpListener::bind(address).map_err(|error| {
-                            io::Error::other(format!("Wi-Fi 地址 {address} 无法监听: {error}"))
-                        })?;
-                        listener.set_nonblocking(true)?;
-                        let actual = listener.local_addr()?;
-                        (WifiEndpoint::Listener(listener), WifiTarget::Listen(actual))
+                    WifiTarget::Listen(addresses) => {
+                        let listeners = addresses
+                            .into_iter()
+                            .map(|address| bind_listener(address, Transport::Wifi))
+                            .collect::<io::Result<Vec<_>>>()?;
+                        let actual = listeners
+                            .iter()
+                            .map(TcpListener::local_addr)
+                            .collect::<io::Result<Vec<_>>>()?;
+                        (
+                            WifiEndpoint::Listeners(listeners),
+                            WifiTarget::Listen(actual),
+                        )
                     }
                     WifiTarget::Connect(address) => (WifiEndpoint::Tablet(address), target),
                 };
@@ -202,10 +211,12 @@ impl Service {
             control: Arc::clone(&control),
             workers: Vec::new(),
         };
-        emit(
-            &receiver.events,
-            Event::Listening(usb.local_addr()?, dry_run),
-        );
+        if let Some(listener) = &usb {
+            emit(
+                &receiver.events,
+                Event::Listening(listener.local_addr()?, dry_run),
+            );
+        }
         if let Some((endpoint, target, mut pairing, pin)) = wifi {
             emit(&receiver.events, Event::WifiTarget(target));
             emit(&receiver.events, Event::Pin(pin));
@@ -221,13 +232,17 @@ impl Service {
                         })?,
                 );
         }
-        service.workers.push(
-            thread::Builder::new()
-                .name("EsTab USB".into())
-                .spawn(move || {
-                    run_usb(usb, &receiver, &control);
-                })?,
-        );
+        if let Some(listener) = usb {
+            service
+                .workers
+                .push(
+                    thread::Builder::new()
+                        .name("EsTab USB".into())
+                        .spawn(move || {
+                            run_usb(listener, &receiver, &control);
+                        })?,
+                );
+        }
         Ok((service, receive_events))
     }
 
@@ -235,6 +250,17 @@ impl Service {
         self.control.refresh_pin.store(true, Ordering::Relaxed);
         self.control.changed.notify_all();
     }
+}
+
+fn bind_listener(address: SocketAddr, transport: Transport) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(address).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("{} 地址 {address} 无法监听 · {error}", transport.label()),
+        )
+    })?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 impl Drop for Service {
@@ -283,13 +309,12 @@ fn run_wifi(
             }
         }
         let stream = match &endpoint {
-            WifiEndpoint::Listener(listener) => match listener.accept() {
-                Ok((stream, _)) => Some(stream),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            WifiEndpoint::Listeners(listeners) => match accept_wifi(listeners) {
+                Ok(Some(stream)) => Some(stream),
+                Ok(None) => {
                     control.wait(Duration::from_millis(60));
                     None
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
                 Err(error) => {
                     report_issue(receiver, control, Transport::Wifi, Err(error));
                     break;
@@ -311,6 +336,21 @@ fn run_wifi(
             control.wait(Duration::from_millis(700));
         }
     }
+}
+
+fn accept_wifi(listeners: &[TcpListener]) -> io::Result<Option<TcpStream>> {
+    for listener in listeners {
+        match listener.accept() {
+            Ok((stream, _)) => return Ok(Some(stream)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 fn report_issue(
@@ -567,7 +607,7 @@ mod tests {
     fn live_edit_waits_for_release_and_stop_finishes_the_active_stroke() {
         let profiles = Arc::new(ProfileStore::new(Profiles::load(None).unwrap()));
         let (service, events) = Service::start(
-            "127.0.0.1:0".parse().unwrap(),
+            Some("127.0.0.1:0".parse().unwrap()),
             None,
             true,
             Arc::clone(&profiles),
@@ -632,5 +672,40 @@ mod tests {
             }
         }
         panic!("missing event {prefix}");
+    }
+
+    #[test]
+    fn wifi_checks_each_listener_and_accepts_loopback_on_wildcard() {
+        let first = bind_listener("127.0.0.1:0".parse().unwrap(), Transport::Wifi).unwrap();
+        let second = bind_listener("0.0.0.0:0".parse().unwrap(), Transport::Wifi).unwrap();
+        let first_address = first.local_addr().unwrap();
+        let second_address =
+            SocketAddr::new(first_address.ip(), second.local_addr().unwrap().port());
+        let listeners = [first, second];
+        assert!(accept_wifi(&listeners).unwrap().is_none());
+        for address in [second_address, first_address] {
+            let client = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            let accepted = accept_wifi(&listeners).unwrap().unwrap();
+            assert_eq!(accepted.peer_addr().unwrap(), client.local_addr().unwrap());
+        }
+    }
+
+    #[test]
+    fn start_releases_the_first_address_if_a_later_address_is_occupied() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_address = first.local_addr().unwrap();
+        let occupied = other.local_addr().unwrap();
+        drop(first);
+        let result = Service::start(
+            None,
+            Some(WifiTarget::Listen(vec![first_address, occupied])),
+            true,
+            Arc::new(ProfileStore::new(Profiles::load(None).unwrap())),
+            TargetMonitor::default(),
+        );
+        let error = result.err().expect("an occupied address must fail startup");
+        assert!(error.to_string().contains(&occupied.to_string()));
+        assert!(TcpListener::bind(first_address).is_ok());
     }
 }

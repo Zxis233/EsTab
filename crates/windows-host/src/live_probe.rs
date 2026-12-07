@@ -135,7 +135,7 @@ fn verify_reconnect(
     let selection = TargetMonitor::default();
     *selection.lock().unwrap() = Some(first.id.clone());
     let (_service, events) = Service::start(
-        "127.0.0.1:0".parse().unwrap(),
+        Some("127.0.0.1:0".parse().unwrap()),
         None,
         false,
         Arc::new(ProfileStore::new(Profiles::load(None)?)),

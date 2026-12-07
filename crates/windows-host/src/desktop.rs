@@ -1,5 +1,6 @@
 use crate::{
     adb,
+    network::{self, AddressKey, LocalAddress},
     profile::{Config, ProfileStore, Profiles},
     receiver::{Event, Service, TargetMonitor, WifiTarget},
     storage,
@@ -23,11 +24,21 @@ pub(crate) enum Mode {
     Tablet,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub(crate) enum ListenAddresses {
+    Selected { addresses: Vec<AddressKey> },
+    AllIpv4,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Settings {
     pub mode: Mode,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub pc_ip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_addresses: Option<ListenAddresses>,
     pub tablet_ip: String,
     pub port: u16,
     pub usb_serial: Option<String>,
@@ -39,6 +50,7 @@ impl Default for Settings {
         Self {
             mode: Mode::Usb,
             pc_ip: String::new(),
+            listen_addresses: None,
             tablet_ip: String::new(),
             port: 27183,
             usb_serial: None,
@@ -60,28 +72,104 @@ impl Settings {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
     }
 
-    pub(crate) fn wifi_target(&self) -> io::Result<Option<WifiTarget>> {
-        let (text, label) = match self.mode {
-            Mode::Usb => return Ok(None),
-            Mode::Listen => (&self.pc_ip, "电脑"),
-            Mode::Tablet => (&self.tablet_ip, "平板"),
-        };
-        let error = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("请输入{label}的有效局域网 IP 地址"),
-            )
-        };
-        let ip = text.trim().parse::<IpAddr>().map_err(|_| error())?;
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-            return Err(error());
+    pub(crate) fn select_listen_addresses(&mut self, choices: ListenAddresses) {
+        self.listen_addresses = Some(choices);
+        self.pc_ip.clear();
+    }
+
+    pub(crate) fn refresh_listen_addresses(&mut self, available: &[LocalAddress]) {
+        match &mut self.listen_addresses {
+            None => {
+                let previous = self.pc_ip.trim();
+                let chosen = if previous.is_empty() {
+                    match available {
+                        [only] => Some(only),
+                        _ => None,
+                    }
+                } else {
+                    previous
+                        .parse::<Ipv4Addr>()
+                        .ok()
+                        .and_then(|ip| available.iter().find(|entry| entry.key.ip == ip))
+                };
+                if let Some(chosen) = chosen {
+                    self.select_listen_addresses(ListenAddresses::Selected {
+                        addresses: vec![chosen.key.clone()],
+                    });
+                }
+            }
+            Some(ListenAddresses::Selected { addresses }) => {
+                // Follow a changed IP only when the saved and current choices on its adapter are unique.
+                for index in 0..addresses.len() {
+                    let saved = &addresses[index];
+                    if available.iter().any(|entry| &entry.key == saved)
+                        || addresses
+                            .iter()
+                            .filter(|key| key.interface == saved.interface)
+                            .count()
+                            != 1
+                    {
+                        continue;
+                    }
+                    let mut candidates = available
+                        .iter()
+                        .filter(|entry| entry.key.interface == saved.interface);
+                    if let (Some(only), None) = (candidates.next(), candidates.next()) {
+                        addresses[index] = only.key.clone();
+                    }
+                }
+            }
+            Some(ListenAddresses::AllIpv4) => {}
         }
-        let address = SocketAddr::new(ip, self.port);
-        Ok(Some(match self.mode {
-            Mode::Listen => WifiTarget::Listen(address),
-            Mode::Tablet => WifiTarget::Connect(address),
-            Mode::Usb => unreachable!(),
-        }))
+    }
+
+    fn wifi_target(&self, available: &[LocalAddress]) -> io::Result<Option<WifiTarget>> {
+        let bad_input = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
+        match self.mode {
+            Mode::Usb => Ok(None),
+            Mode::Listen => {
+                let selected = match &self.listen_addresses {
+                    Some(ListenAddresses::AllIpv4) => {
+                        return Ok(Some(WifiTarget::Listen(vec![SocketAddr::from((
+                            Ipv4Addr::UNSPECIFIED,
+                            self.port,
+                        ))])));
+                    }
+                    Some(ListenAddresses::Selected { addresses }) if !addresses.is_empty() => {
+                        addresses
+                    }
+                    _ => return Err(bad_input("请先选择本机监听地址")),
+                };
+                let mut sockets = Vec::with_capacity(selected.len());
+                for key in selected {
+                    if !available.iter().any(|entry| &entry.key == key) {
+                        return Err(bad_input(&format!(
+                            "监听地址 {} 已不可用，请重新选择",
+                            key.ip
+                        )));
+                    }
+                    let address = SocketAddr::from((key.ip, self.port));
+                    if !sockets.contains(&address) {
+                        sockets.push(address);
+                    }
+                }
+                Ok(Some(WifiTarget::Listen(sockets)))
+            }
+            Mode::Tablet => {
+                let ip = self
+                    .tablet_ip
+                    .trim()
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(|ip| !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()))
+                    .ok_or_else(|| bad_input("请输入平板的有效局域网 IP 地址"))?;
+                Ok(Some(WifiTarget::Connect(SocketAddr::new(ip, self.port))))
+            }
+        }
+    }
+
+    fn uses_wildcard(&self) -> bool {
+        self.mode == Mode::Listen && self.listen_addresses == Some(ListenAddresses::AllIpv4)
     }
 }
 
@@ -114,19 +202,23 @@ pub(crate) fn profile_path(override_path: Option<PathBuf>) -> io::Result<PathBuf
 
 pub(crate) enum Command {
     Discover,
+    DiscoverAddresses,
     Start(Settings, Option<adb::Device>),
     Stop,
     RefreshPin,
     SaveTargetMonitor(Option<String>),
+    SaveListenAddresses(ListenAddresses),
     Save(Config),
     Exit,
 }
 
 pub(crate) enum Notice {
     Devices(io::Result<Vec<adb::Device>>),
+    Addresses(io::Result<Vec<LocalAddress>>),
     Started(io::Result<Option<String>>),
     Event(Event),
     MonitorSaveFailed(io::Error),
+    ListenAddressesSaveFailed(io::Error),
     Saved(io::Result<()>),
     Stopped(Option<String>),
     Finished,
@@ -200,14 +292,16 @@ struct Running {
 impl Running {
     fn start(
         settings: &Settings,
+        available: &[LocalAddress],
         device: Option<&adb::Device>,
         profiles: Arc<ProfileStore>,
         target_monitor: TargetMonitor,
         dry_run: bool,
     ) -> io::Result<Self> {
+        let usb_address = (!settings.uses_wildcard()).then(|| settings.usb_address());
         let (service, events) = Service::start(
-            settings.usb_address(),
-            settings.wifi_target()?,
+            usb_address,
+            settings.wifi_target(available)?,
             dry_run,
             profiles,
             target_monitor,
@@ -259,14 +353,34 @@ fn run(
             Ok(Command::Discover) => {
                 let _ = notices.send(Notice::Devices(adb::devices()));
             }
-            Ok(Command::Start(settings, device)) if running.is_none() => {
-                let result = Running::start(
-                    &settings,
-                    device.as_ref(),
-                    Arc::clone(&profiles),
-                    Arc::clone(&target_monitor),
-                    dry_run,
-                )
+            Ok(Command::DiscoverAddresses) => {
+                let _ = notices.send(Notice::Addresses(network::physical_ipv4_addresses()));
+            }
+            Ok(Command::Start(mut settings, device)) if running.is_none() => {
+                let result = (|| {
+                    let mut available = Vec::new();
+                    if settings.mode == Mode::Listen {
+                        match network::physical_ipv4_addresses() {
+                            Ok(entries) => {
+                                settings.refresh_listen_addresses(&entries);
+                                let _ = notices.send(Notice::Addresses(Ok(entries.clone())));
+                                available = entries;
+                            }
+                            Err(error) if settings.uses_wildcard() => {
+                                let _ = notices.send(Notice::Addresses(Err(error)));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Running::start(
+                        &settings,
+                        &available,
+                        device.as_ref(),
+                        Arc::clone(&profiles),
+                        Arc::clone(&target_monitor),
+                        dry_run,
+                    )
+                })()
                 .map(|session| {
                     running = Some(session);
                     if dry_run {
@@ -298,6 +412,17 @@ fn run(
                     });
                     if let Err(error) = result {
                         let _ = notices.send(Notice::MonitorSaveFailed(error));
+                    }
+                }
+            }
+            Ok(Command::SaveListenAddresses(choices)) => {
+                if !dry_run {
+                    let result = Settings::load(&settings_path).and_then(|mut saved| {
+                        saved.select_listen_addresses(choices);
+                        storage::write_toml(&settings_path, &saved)
+                    });
+                    if let Err(error) = result {
+                        let _ = notices.send(Notice::ListenAddressesSaveFailed(error));
                     }
                 }
             }
@@ -349,5 +474,95 @@ mod tests {
         assert_eq!(stored.mode, initial.mode);
         assert_eq!(stored.pc_ip, initial.pc_ip);
         assert_eq!(stored.port, initial.port);
+    }
+
+    fn local(interface: &str, ip: &str) -> LocalAddress {
+        LocalAddress {
+            key: AddressKey {
+                interface: interface.into(),
+                ip: ip.parse().unwrap(),
+            },
+            name: interface.into(),
+        }
+    }
+
+    #[test]
+    fn restores_legacy_address_and_follows_only_an_unambiguous_ip_change() {
+        let original = local("Ethernet", "192.0.2.2");
+        let other = local("Wi-Fi", "198.51.100.2");
+        let changed = local("Ethernet", "192.0.2.3");
+        let alias = local("Ethernet", "192.0.2.4");
+        let mut settings = Settings {
+            mode: Mode::Listen,
+            pc_ip: original.key.ip.to_string(),
+            ..Settings::default()
+        };
+        settings.refresh_listen_addresses(&[original.clone(), other.clone()]);
+        assert_eq!(
+            settings.listen_addresses,
+            Some(ListenAddresses::Selected {
+                addresses: vec![original.key]
+            })
+        );
+        settings.refresh_listen_addresses(&[changed.clone(), alias.clone()]);
+        assert!(settings.wifi_target(&[changed.clone(), alias]).is_err());
+
+        settings.refresh_listen_addresses(&[changed.clone(), other.clone()]);
+        let Some(WifiTarget::Listen(targets)) = settings
+            .wifi_target(&[changed.clone(), other.clone()])
+            .unwrap()
+        else {
+            panic!("expected a Wi-Fi listener");
+        };
+        assert_eq!(
+            targets,
+            vec![SocketAddr::from((changed.key.ip, settings.port))]
+        );
+        settings.select_listen_addresses(ListenAddresses::Selected {
+            addresses: vec![changed.key.clone(), other.key.clone()],
+        });
+        let Some(WifiTarget::Listen(targets)) = settings
+            .wifi_target(&[changed.clone(), other.clone()])
+            .unwrap()
+        else {
+            panic!("expected Wi-Fi listeners");
+        };
+        assert_eq!(
+            targets,
+            vec![
+                SocketAddr::from((changed.key.ip, settings.port)),
+                SocketAddr::from((other.key.ip, settings.port)),
+            ]
+        );
+        assert!(settings.wifi_target(&[changed]).is_err());
+    }
+
+    #[test]
+    fn saves_explicit_wildcard_independently_of_the_available_adapters() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("desktop.toml");
+        let settings = Settings {
+            mode: Mode::Listen,
+            port: 27184,
+            ..Settings::default()
+        };
+        storage::write_toml(&path, &settings).unwrap();
+        let worker = DesktopWorker::new(
+            folder.path().join("profiles.toml"),
+            Profiles::load(None).unwrap(),
+            path.clone(),
+            None,
+            false,
+        )
+        .unwrap();
+        worker.send(Command::SaveListenAddresses(ListenAddresses::AllIpv4));
+        drop(worker);
+
+        let saved = Settings::load(&path).unwrap();
+        assert!(saved.uses_wildcard());
+        let Some(WifiTarget::Listen(targets)) = saved.wifi_target(&[]).unwrap() else {
+            panic!("expected a single wildcard listener");
+        };
+        assert_eq!(targets, vec!["0.0.0.0:27184".parse().unwrap()]);
     }
 }
